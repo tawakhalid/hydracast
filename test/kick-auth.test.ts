@@ -19,7 +19,7 @@ import { readFrame, readFollow } from '../src/main/eventsub'
 import { readKickCategories, readTwitchCategories, readTwitchInfo } from '../src/main/streaminfo'
 import { readKickSendResult } from '../src/main/chat/send'
 import { readKickAuthedCount } from '../src/main/viewers'
-import { readBrokerFrame, toActivity } from '../src/main/kickfollows'
+import { KickFollows, readBrokerFrame, toActivity } from '../src/main/kickfollows'
 
 let failures = 0
 const check = (label: string, pass: boolean, extra = '') => {
@@ -249,5 +249,62 @@ check(
   kickFollow.id
 )
 
-console.log(failures ? `\n${failures} check(s) failed` : '\nAll kick/eventsub checks passed')
-process.exit(failures ? 1 : 0)
+// ------------------------------------------------ follows survive an outage ---
+// The bug this pins: `open` gave up whenever it could not get a token, and a
+// token needs the network. An internet drop therefore left the follow socket
+// with no connection and no retry timer - dead until the app was restarted -
+// so a follow arriving a minute later was never seen. Not having a token right
+// now is not the same as not having an account.
+
+const kickDestination = {
+  id: 'kick-1',
+  kind: 'kick',
+  name: 'Kick',
+  enabled: true,
+  url: '',
+  streamKey: '',
+  chat: {}
+} as unknown as Parameters<KickFollows['sync']>[0][number]
+
+/** How many retries are armed; the field is private, the behaviour is not. */
+const armed = (f: KickFollows): number =>
+  (f as unknown as { pending: Map<string, unknown> }).pending.size
+
+/** Lets queued microtasks and the sync's async open() settle. */
+const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
+
+void (async () => {
+  // A provider that behaves exactly as one does mid-outage: no token, no error.
+  const stranded = new KickFollows(async () => null)
+
+  stranded.sync([kickDestination])
+  await settle()
+  check(
+    'a token-less open arms a retry instead of giving up',
+    armed(stranded) === 1,
+    String(armed(stranded))
+  )
+
+  // A second sync must not start a rival socket beside the pending retry, or
+  // every follow would arrive twice once both connected.
+  stranded.sync([kickDestination])
+  await settle()
+  check(
+    'a pending retry is not doubled by another sync',
+    armed(stranded) === 1,
+    String(armed(stranded))
+  )
+
+  // And removing the destination has to clear it, or a disabled account keeps
+  // trying to reconnect forever.
+  stranded.sync([])
+  check(
+    'removing the destination clears the pending retry',
+    armed(stranded) === 0,
+    String(armed(stranded))
+  )
+  stranded.stop()
+
+  console.log(failures ? `\n${failures} check(s) failed` : '\nAll kick/eventsub checks passed')
+  process.exit(failures ? 1 : 0)
+})()

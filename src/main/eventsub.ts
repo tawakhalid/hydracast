@@ -128,6 +128,10 @@ export class TwitchEventSub extends EventEmitter {
   private tokens: FollowTokenProvider
   private connections = new Map<string, Connection>()
   private wanted = new Map<string, Platform>()
+  /** Timers for attempts that never got as far as a socket. */
+  private pending = new Map<string, NodeJS.Timeout>()
+  /** How many such attempts in a row, so the backoff still grows. */
+  private misses = new Map<string, number>()
 
   constructor(tokens: FollowTokenProvider) {
     super()
@@ -148,11 +152,18 @@ export class TwitchEventSub extends EventEmitter {
     }
     this.wanted = next
 
-    for (const id of [...this.connections.keys()]) {
+    // The union, not just the connections: a destination whose open never
+    // produced a socket exists only as a pending timer, and iterating
+    // connections alone left it retrying after it had been switched off.
+    for (const id of new Set([...this.connections.keys(), ...this.pending.keys()])) {
       if (!next.has(id)) this.dropConnection(id)
     }
     for (const id of next.keys()) {
-      if (!this.connections.has(id)) void this.open(id, EVENTSUB_WS)
+      // A pending retry counts as being handled. Without this the entry-less
+      // window left by a failed open would let sync start a second socket
+      // alongside the one the timer is about to make, and every follow would
+      // arrive twice.
+      if (!this.connections.has(id) && !this.pending.has(id)) void this.open(id, EVENTSUB_WS)
     }
   }
 
@@ -161,7 +172,10 @@ export class TwitchEventSub extends EventEmitter {
     if (!platform) return
 
     const auth = await this.tokens(platformId)
-    if (!auth) return
+    if (!auth) {
+      this.retryLater(platformId)
+      return
+    }
     if (!auth.scopes.includes(FOLLOWS_SCOPE)) {
       // Accounts connected before follows existed have no such scope. Say so
       // once, rather than reconnecting forever against a subscription that
@@ -208,6 +222,7 @@ export class TwitchEventSub extends EventEmitter {
     switch (frame.type) {
       case 'welcome':
         conn.attempts = 0
+        this.misses.delete(platformId)
         this.armKeepalive(platformId, conn, frame.keepaliveSec)
         await this.subscribe(platformId, frame.sessionId)
         break
@@ -254,6 +269,31 @@ export class TwitchEventSub extends EventEmitter {
       conn.socket.terminate()
     }, window)
     if (typeof conn.keepaliveTimer.unref === 'function') conn.keepaliveTimer.unref()
+  }
+
+  /**
+   * Arms another attempt after an open that never reached a socket.
+   *
+   * The reason this exists: `open` gives up early whenever it cannot get a
+   * token, and a token needs the network, so an internet drop made it return
+   * with no socket and no timer - permanently, because the stale connection
+   * entry then made `sync` skip the destination too. A follow arriving just
+   * after the connection came back was never seen. Not having a token *right
+   * now* is not the same as not having an account.
+   */
+  private retryLater(platformId: string): void {
+    if (this.pending.has(platformId)) return
+    const missed = (this.misses.get(platformId) ?? 0) + 1
+    this.misses.set(platformId, missed)
+    const timer = setTimeout(
+      () => {
+        this.pending.delete(platformId)
+        if (this.wanted.has(platformId)) void this.open(platformId, EVENTSUB_WS)
+      },
+      Math.min(30_000, 1000 * 2 ** Math.min(missed, 5))
+    )
+    if (typeof timer.unref === 'function') timer.unref()
+    this.pending.set(platformId, timer)
   }
 
   private scheduleRetry(platformId: string, conn: Connection): void {
@@ -310,6 +350,11 @@ export class TwitchEventSub extends EventEmitter {
   }
 
   private dropConnection(platformId: string): void {
+    const timer = this.pending.get(platformId)
+    if (timer) clearTimeout(timer)
+    this.pending.delete(platformId)
+    this.misses.delete(platformId)
+
     const conn = this.connections.get(platformId)
     if (!conn) return
     conn.closedByUs = true
@@ -320,7 +365,11 @@ export class TwitchEventSub extends EventEmitter {
   }
 
   stop(): void {
-    for (const id of [...this.connections.keys()]) this.dropConnection(id)
+    // Includes destinations that only ever had a retry timer, which
+    // dropConnection alone would skip on its early return.
+    for (const id of new Set([...this.connections.keys(), ...this.pending.keys()])) {
+      this.dropConnection(id)
+    }
     this.wanted.clear()
   }
 }
