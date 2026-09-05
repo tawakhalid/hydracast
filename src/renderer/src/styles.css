@@ -375,8 +375,9 @@ select {
   overflow: hidden;
 }
 
-.chat-column {
-  /* Width is driven by settings.chatWidth and dragged via .splitter. */
+.chat-column,
+.center-column {
+  /* Widths are driven by the layout and dragged via .splitter. */
   flex-shrink: 0;
   display: flex;
   min-width: 0;
@@ -1950,11 +1951,13 @@ select.input option {
 
 /* Panels stack vertically inside a region. */
 .workspace-left > .panel-frame + .panel-frame,
+.center-column > .panel-frame + .panel-frame,
 .chat-column > .panel-frame + .panel-frame {
   margin-top: 0;
 }
 
-.chat-column {
+.chat-column,
+.center-column {
   flex-direction: column;
   gap: 16px;
 }

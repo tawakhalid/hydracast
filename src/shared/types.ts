@@ -86,7 +86,17 @@ export interface Platform {
 export type PanelId = 'preview' | 'destinations' | 'chat' | 'activity'
 
 /** Which column a panel sits in. */
-export type PanelRegion = 'left' | 'right'
+export type PanelRegion = 'left' | 'center' | 'right'
+
+/**
+ * The columns, in the order they appear on screen.
+ *
+ * Iterated rather than written out wherever every region has to be visited, so
+ * adding a fourth is a change here and nowhere else - the two-column version of
+ * this had 'left' and 'right' spelled out in half a dozen places, and each one
+ * was a chance to miss the new column and silently drop its panels.
+ */
+export const PANEL_REGIONS: PanelRegion[] = ['left', 'center', 'right']
 
 export interface PanelState {
   id: PanelId
@@ -105,6 +115,14 @@ export interface LayoutValues {
   chatFontSize: number
   /** Width of the right-hand region, px. */
   chatWidth: number
+  /**
+   * Width of the middle region, px.
+   *
+   * The left column takes whatever is left over rather than carrying a width of
+   * its own: something has to absorb a window resize, and a column that cannot
+   * grow would leave a gap down the side of the workspace.
+   */
+  centerWidth: number
   panels: PanelState[]
 }
 
@@ -705,6 +723,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
       builtIn: true,
       chatFontSize: 13.5,
       chatWidth: 380,
+      centerWidth: 420,
       panels: DEFAULT_PANELS
     }
   ],
@@ -722,6 +741,7 @@ export function layoutValuesOf(source: LayoutValues): LayoutValues {
   return {
     chatFontSize: source.chatFontSize,
     chatWidth: source.chatWidth,
+    centerWidth: source.centerWidth,
     panels: source.panels.map((p) => ({ ...p }))
   }
 }
@@ -825,18 +845,25 @@ export function placePanel(
   return { ...layoutValuesOf(values), panels: renumber(panels) }
 }
 
-/** Sends a panel to the other region, placing it last. */
+/**
+ * Sends a panel to the next region, placing it last.
+ *
+ * Cycles rather than toggles now that there are three columns, wrapping from
+ * the last back to the first so repeating the action always gets somewhere and
+ * every column is reachable without a drag.
+ */
 export function switchRegion(values: LayoutValues, id: PanelId): LayoutValues {
   const panel = values.panels.find((p) => p.id === id)
   if (!panel) return values
-  const region: PanelRegion = panel.region === 'left' ? 'right' : 'left'
+  const at = PANEL_REGIONS.indexOf(panel.region)
+  const region = PANEL_REGIONS[(at + 1) % PANEL_REGIONS.length]
   const last = values.panels.filter((p) => p.region === region).length
   return withPanel(values, id, { region, order: last })
 }
 
 function renumber(panels: PanelState[]): PanelState[] {
   const out: PanelState[] = []
-  for (const region of ['left', 'right'] as PanelRegion[]) {
+  for (const region of PANEL_REGIONS) {
     panels
       .filter((p) => p.region === region)
       .sort((a, b) => a.order - b.order)
@@ -880,6 +907,9 @@ export function ensureLayouts(settings: AppSettings): AppSettings {
     return {
       chatFontSize: values.chatFontSize ?? builtIn.chatFontSize,
       chatWidth: values.chatWidth ?? builtIn.chatWidth,
+      // Absent in every layout saved before the middle column existed, which is
+      // exactly the additive case this function is for.
+      centerWidth: values.centerWidth ?? builtIn.centerWidth,
       panels: renumber(panels)
     }
   }

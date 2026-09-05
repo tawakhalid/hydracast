@@ -18,6 +18,7 @@ import {
   movePanel,
   placePanel,
   panelsIn,
+  PANEL_REGIONS,
   switchRegion,
   uniqueLayoutName,
   withPanel
@@ -226,6 +227,61 @@ check('the built-in layout is named Default', builtIn.name === 'Default')
 check('the built-in layout is flagged so the UI can protect it', builtIn.builtIn === true)
 check('every default panel starts visible', DEFAULT_PANELS.every((p) => p.visible))
 check('the activity panel exists by default', DEFAULT_PANELS.some((p) => p.id === 'activity'))
+
+// ---- the middle column -----------------------------------------------------
+// Added after two columns proved too few. The risk in widening this is a panel
+// falling into a region nothing iterates over and vanishing from the UI with no
+// way back, so what these pin is that every column is reachable and accounted
+// for - not the pixel width of anything.
+
+check('there are three columns', PANEL_REGIONS.length === 3, PANEL_REGIONS.join(','))
+check(
+  'they are ordered as they appear on screen',
+  PANEL_REGIONS.join(',') === 'left,center,right',
+  PANEL_REGIONS.join(',')
+)
+
+// Cycling, not toggling: repeating the action has to reach every column and
+// come back, or a panel sent to the middle could never be sent home.
+const toCenter = switchRegion(base(), 'preview')
+check('a left panel switches to the middle', panelsIn(toCenter, 'center').some((p) => p.id === 'preview'))
+const toRight = switchRegion(toCenter, 'preview')
+check('the middle switches on to the right', panelsIn(toRight, 'right').some((p) => p.id === 'preview'))
+const wrapped = switchRegion(toRight, 'preview')
+check('the right wraps back to the left', panelsIn(wrapped, 'left').some((p) => p.id === 'preview'))
+
+const intoMiddle = placePanel(base(), 'chat', 'center', 0)
+check('a panel can be dropped into the middle', panelsIn(intoMiddle, 'center').map((p) => p.id).join(',') === 'chat')
+check('it leaves the column it came from', !panelsIn(intoMiddle, 'right').some((p) => p.id === 'chat'))
+check(
+  'the middle renumbers from zero like any other column',
+  panelsIn(placePanel(intoMiddle, 'activity', 'center', 0), 'center').every((p, i) => p.order === i)
+)
+
+// ---- width migration -------------------------------------------------------
+// `mine` above is deliberately a layout saved before the middle column existed,
+// so it carries no centerWidth at all. Filling it must not disturb anything the
+// user actually chose.
+const widened = ensureLayouts({ ...DEFAULT_SETTINGS, layouts: [{ ...builtIn }, { ...mine }] })
+const migrated = widened.layouts.find((l) => l.id === 'layout-mine')!
+check(
+  'a layout saved without a middle width gets the default',
+  migrated.centerWidth === builtIn.centerWidth,
+  String(migrated.centerWidth)
+)
+check('migration leaves the chosen chat width alone', migrated.chatWidth === 700, String(migrated.chatWidth))
+check('migration leaves the chosen font size alone', migrated.chatFontSize === 20, String(migrated.chatFontSize))
+check(
+  'a width the user set is carried through untouched',
+  ensureLayouts({
+    ...DEFAULT_SETTINGS,
+    layouts: [{ ...builtIn }, { ...mine, centerWidth: 512 }]
+  }).layouts.find((l) => l.id === 'layout-mine')!.centerWidth === 512
+)
+check(
+  'copying layout values carries the middle width',
+  layoutValuesOf({ ...base(), centerWidth: 333 }).centerWidth === 333
+)
 
 console.log(failures ? `\n${failures} FAILED` : '\nALL CHECKS PASSED')
 process.exit(failures ? 1 : 0)

@@ -56,9 +56,22 @@ import SettingsModal from './components/SettingsModal'
 
 type View = 'broadcast' | 'logs'
 
-/** Bounds for the draggable chat column, px. */
+/** Bounds for the draggable side columns, px. */
 const MIN_CHAT_W = 280
 const MAX_CHAT_W = 820
+
+/**
+ * Bounds for the middle column.
+ *
+ * Narrower at the bottom end than the chat column because the middle is where
+ * the destinations list tends to go, and that reads fine in less width than a
+ * chat log does.
+ */
+const MIN_CENTER_W = 220
+const MAX_CENTER_W = 900
+
+/** Which boundary a drag is moving. The left column absorbs the difference. */
+type ResizeEdge = 'center' | 'right'
 
 const emptySnapshot: Snapshot = {
   ingest: {
@@ -96,11 +109,15 @@ export default function App() {
   const [activity, setActivity] = useState<ActivityEvent[]>([])
   const [editing, setEditing] = useState(false)
   const [drag, setDrag] = useState<{ id: PanelId; region: PanelRegion; index: number } | null>(null)
-  const regionRefs = useRef<Record<PanelRegion, HTMLDivElement | null>>({ left: null, right: null })
+  const regionRefs = useRef<Record<PanelRegion, HTMLDivElement | null>>({
+    left: null,
+    center: null,
+    right: null
+  })
   const panelRefs = useRef(new Map<PanelId, HTMLDivElement>())
   const workspaceRef = useRef<HTMLDivElement>(null)
-  const [dragWidth, setDragWidth] = useState<number | null>(null)
-  const [resizing, setResizing] = useState(false)
+  /** The boundary being dragged and its live width, or null when idle. */
+  const [sizing, setSizing] = useState<{ edge: ResizeEdge; width: number } | null>(null)
   const [view, setView] = useState<View>('broadcast')
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [focusPlatform, setFocusPlatform] = useState<string | null>(null)
@@ -376,8 +393,13 @@ export default function App() {
     e.preventDefault()
 
     const targetAt = (x: number, y: number): { region: PanelRegion; index: number } => {
+      // Tested right to left because the columns are laid out in that order, so
+      // the first one whose left edge the pointer has passed is the one it is
+      // over. The left column is the fallback and needs no measurement.
       const right = regionRefs.current.right?.getBoundingClientRect()
-      const region: PanelRegion = right && x >= right.left ? 'right' : 'left'
+      const center = regionRefs.current.center?.getBoundingClientRect()
+      const region: PanelRegion =
+        right && x >= right.left ? 'right' : center && x >= center.left ? 'center' : 'left'
 
       const siblings = panelsIn(layout, region).filter((p) => p.id !== id)
       let index = siblings.length
@@ -408,27 +430,37 @@ export default function App() {
   }
 
   /**
-   * Drags the right-hand region wider or narrower. The width is tracked locally
-   * for the duration of the drag and committed once on release, so a resize
-   * costs one write rather than one per pointer move.
+   * Drags one column boundary wider or narrower.
+   *
+   * Both columns are measured from their own right edge, which does not move
+   * during a drag: the columns to the right of the one being sized have fixed
+   * widths and are anchored to the workspace edge, so only the left column -
+   * the flexible one - takes up the difference.
+   *
+   * The width is tracked locally for the duration of the drag and committed
+   * once on release, so a resize costs one write rather than one per move.
    */
-  const startResize = (e: React.PointerEvent): void => {
+  const startResize = (edge: ResizeEdge) => (e: React.PointerEvent) => {
     e.preventDefault()
-    const el = workspaceRef.current
-    if (!el) return
-    const right = el.getBoundingClientRect().right
-    const clamp = (x: number): number =>
-      Math.round(Math.min(MAX_CHAT_W, Math.max(MIN_CHAT_W, right - x)))
+    const anchor =
+      edge === 'right'
+        ? workspaceRef.current?.getBoundingClientRect().right
+        : regionRefs.current.center?.getBoundingClientRect().right
+    if (anchor === undefined) return
 
-    setResizing(true)
-    const onMove = (ev: PointerEvent): void => setDragWidth(clamp(ev.clientX))
+    const [min, max] = edge === 'right' ? [MIN_CHAT_W, MAX_CHAT_W] : [MIN_CENTER_W, MAX_CENTER_W]
+    const clamp = (x: number): number => Math.round(Math.min(max, Math.max(min, anchor - x)))
+
+    setSizing({ edge, width: clamp(e.clientX) })
+    const onMove = (ev: PointerEvent): void => setSizing({ edge, width: clamp(ev.clientX) })
     const onUp = (ev: PointerEvent): void => {
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       const next = clamp(ev.clientX)
-      setResizing(false)
-      setDragWidth(null)
-      editLayout({ ...layout, chatWidth: next })
+      setSizing(null)
+      editLayout(
+        edge === 'right' ? { ...layout, chatWidth: next } : { ...layout, centerWidth: next }
+      )
     }
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
@@ -437,9 +469,10 @@ export default function App() {
   const platforms = config?.platforms ?? []
   const layout: LayoutValues = config
     ? activeLayout(config.settings)
-    : { chatFontSize: 13.5, chatWidth: MIN_CHAT_W, panels: [] }
+    : { chatFontSize: 13.5, chatWidth: MIN_CHAT_W, centerWidth: MIN_CENTER_W, panels: [] }
   // The dragged width wins while a drag is in flight; the saved one otherwise.
-  const chatWidth = dragWidth ?? layout.chatWidth
+  const chatWidth = sizing?.edge === 'right' ? sizing.width : layout.chatWidth
+  const centerWidth = sizing?.edge === 'center' ? sizing.width : layout.centerWidth
   const liveCount = useMemo(
     () => Object.values(snapshot.relays).filter((r) => r.status === 'live').length,
     [snapshot.relays]
@@ -481,6 +514,7 @@ export default function App() {
   }
 
   const leftPanels = config ? panelsIn(layout, 'left') : []
+  const centerPanels = config ? panelsIn(layout, 'center') : []
   const rightPanels = config ? panelsIn(layout, 'right') : []
 
   /** Renders a region's panels with the drop indicator at the pending index. */
@@ -832,13 +866,33 @@ export default function App() {
                 {withDropLine(leftPanels, 'left')}
               </div>
 
+              {/* The middle column earns its space only once something is in
+                  it, so a two-column layout looks exactly as it did before. It
+                  stays mounted mid-drag so it can be dropped into. */}
+              {(centerPanels.length > 0 || drag) && (
+                <>
+                  <div
+                    className={`splitter ${sizing?.edge === 'center' ? 'dragging' : ''}`}
+                    onPointerDown={startResize('center')}
+                    title="Drag to resize"
+                  />
+                  <div
+                    className="center-column"
+                    style={{ width: centerWidth }}
+                    ref={(el) => (regionRefs.current.center = el)}
+                  >
+                    {withDropLine(centerPanels, 'center')}
+                  </div>
+                </>
+              )}
+
               {/* The right column stays mounted mid-drag so it can be dropped
                   into even when the last panel has just been dragged out. */}
               {(rightPanels.length > 0 || drag) && (
                 <>
                   <div
-                    className={`splitter ${resizing ? 'dragging' : ''}`}
-                    onPointerDown={startResize}
+                    className={`splitter ${sizing?.edge === 'right' ? 'dragging' : ''}`}
+                    onPointerDown={startResize('right')}
                     title="Drag to resize"
                   />
                   <div
@@ -851,7 +905,7 @@ export default function App() {
                 </>
               )}
 
-              {leftPanels.length === 0 && rightPanels.length === 0 && (
+              {leftPanels.length === 0 && centerPanels.length === 0 && rightPanels.length === 0 && (
                 <div className="empty-state" style={{ flex: 1 }}>
                   <AlertIcon size={26} />
                   <div>Every panel is hidden.</div>
