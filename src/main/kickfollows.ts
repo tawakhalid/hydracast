@@ -1,7 +1,7 @@
 import { EventEmitter } from 'events'
 import WebSocket from 'ws'
 import type { ActivityEvent, Platform } from '@shared/types'
-import { BROWSER_HEADERS, browserFetch } from './http'
+import { BROWSER_HEADERS, browserFetch, describeNetworkError } from './http'
 import { BROKER_BASE } from './auth/kick'
 
 /**
@@ -183,7 +183,7 @@ export class KickFollows extends EventEmitter {
     })
 
     socket.on('error', (err: Error) => {
-      this.emit('log', 'warn', `${platform.name} follows: ${err.message}`)
+      this.emit('log', 'warn', `${platform.name} follows: ${describeNetworkError(err)}`)
     })
 
     socket.on('close', () => {
@@ -246,7 +246,7 @@ export class KickFollows extends EventEmitter {
       )
       return 'failed'
     } catch (err) {
-      this.emit('log', 'warn', `${platform.name} follows: ${(err as Error).message}`)
+      this.emit('log', 'warn', `${platform.name} follows: ${describeNetworkError(err)}`)
       return 'failed'
     }
   }

@@ -19,3 +19,20 @@ export const BROWSER_HEADERS: Record<string, string> = {
   accept: 'application/json',
   'accept-language': 'en-US,en;q=0.9'
 }
+/**
+ * A description of a network failure that is never empty.
+ *
+ * Socket errors routinely arrive with a blank `message` and the useful part in
+ * `code`, which logged a bare "Twitch follows:" and told the reader nothing.
+ * A warning that says nothing is worse than no warning: it looks like noise, so
+ * it gets scrolled past, and the outage it was reporting stays invisible.
+ */
+export function describeNetworkError(err: unknown): string {
+  const e = (err ?? {}) as { message?: unknown; code?: unknown; name?: unknown }
+  const message = typeof e.message === 'string' ? e.message.trim() : ''
+  if (message) return message
+  const code = typeof e.code === 'string' ? e.code.trim() : ''
+  if (code) return code
+  const name = typeof e.name === 'string' ? e.name.trim() : ''
+  return name || 'the connection failed with no reason given'
+}

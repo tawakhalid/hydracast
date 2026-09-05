@@ -1,7 +1,7 @@
 import { EventEmitter } from 'events'
 import WebSocket from 'ws'
 import type { ActivityEvent, Platform } from '@shared/types'
-import { BROWSER_HEADERS, browserFetch } from './http'
+import { BROWSER_HEADERS, browserFetch, describeNetworkError } from './http'
 import { TWITCH_CLIENT_ID } from './auth/device'
 
 /**
@@ -191,7 +191,7 @@ export class TwitchEventSub extends EventEmitter {
     })
 
     socket.on('error', (err: Error) => {
-      this.emit('log', 'warn', `${platform.name} follows: ${err.message}`)
+      this.emit('log', 'warn', `${platform.name} follows: ${describeNetworkError(err)}`)
     })
 
     socket.on('close', () => {
