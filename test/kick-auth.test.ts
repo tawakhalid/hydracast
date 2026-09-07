@@ -15,7 +15,7 @@ import {
   buildAuthUrl,
   createPkce
 } from '../src/main/auth/kick'
-import { readFrame, readFollow } from '../src/main/eventsub'
+import { readFrame, readFollow, staleSubscriptions } from '../src/main/eventsub'
 import { readKickCategories, readTwitchCategories, readTwitchInfo } from '../src/main/streaminfo'
 import { readKickSendResult } from '../src/main/chat/send'
 import { readKickAuthedCount } from '../src/main/viewers'
@@ -187,6 +187,55 @@ if (notification.type === 'notification') {
 
 check('a follow with no user is dropped', readFollow({}, { id: 'p' }) === null)
 check('an unknown frame is classified as other', readFrame({}).type === 'other')
+
+// ------------------------------------------------------ stale subscriptions --
+// The bug these pin: Twitch caps follow subscriptions at three per condition
+// and keeps counting one long after the socket that owned it is gone. After a
+// few reconnects the quota was full of subscriptions belonging to dead sockets,
+// every new one was refused, and follower alerts stayed off until the app was
+// restarted. Getting the selection wrong is worse than not clearing at all -
+// deleting a live subscription silences a client that was working.
+
+const sub = (
+  id: string,
+  status: string,
+  sessionId: string,
+  type = 'channel.follow'
+): Record<string, unknown> => ({ id, type, status, transport: { session_id: sessionId } })
+
+const doomed = staleSubscriptions(
+  {
+    data: [
+      sub('dead-1', 'websocket_disconnected', 'old-a'),
+      sub('dead-2', 'websocket_failed_ping_pong', 'old-b'),
+      sub('live', 'enabled', 'other-client'),
+      sub('mine', 'websocket_disconnected', 'now'),
+      sub('other-type', 'websocket_disconnected', 'old-c', 'channel.raid')
+    ]
+  },
+  'now'
+)
+
+check(
+  'subscriptions of dead sockets are cleared',
+  doomed.join(',') === 'dead-1,dead-2',
+  doomed.join(',')
+)
+check('an enabled subscription is left alone', !doomed.includes('live'))
+check('the current session is never cleared', !doomed.includes('mine'))
+check('other subscription types are untouched', !doomed.includes('other-type'))
+
+// A failed list must clear nothing rather than everything: the delete loop runs
+// straight off this, so an unreadable answer has to look like an empty one.
+check('a body with no data clears nothing', staleSubscriptions({}, 'now').length === 0)
+check('a non-object body clears nothing', staleSubscriptions(null, 'now').length === 0)
+check(
+  'an entry with no id is skipped',
+  staleSubscriptions(
+    { data: [{ type: 'channel.follow', status: 'websocket_disconnected', transport: {} }] },
+    'now'
+  ).length === 0
+)
 
 // ---------------------------------------------------------- stream info -----
 const twitchInfo = readTwitchInfo({

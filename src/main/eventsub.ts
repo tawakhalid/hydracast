@@ -111,10 +111,45 @@ export function readFollow(
   }
 }
 
+/**
+ * Picks out follow subscriptions left behind by sockets that are already gone.
+ *
+ * Twitch allows three subscriptions with one type and condition, counts a
+ * subscription against that quota until it clears it, and clears it lazily -
+ * so a socket that dies leaves its own sitting in the way. A handful of
+ * reconnects in quick succession is enough to fill the quota with
+ * subscriptions belonging to sockets that no longer exist, and every new one
+ * is refused from then on.
+ *
+ * Deliberately conservative: an `enabled` subscription belongs to a session
+ * that is still connected, which may well be this app running somewhere else,
+ * and taking its alerts away to make room would trade one silent client for
+ * another. Only the ones Twitch has already given up on are cleared, and the
+ * caller's own session is never touched.
+ */
+export function staleSubscriptions(body: unknown, keepSessionId: string): string[] {
+  const data = rec(body)['data']
+  if (!Array.isArray(data)) return []
+
+  const ids: string[] = []
+  for (const entry of data) {
+    const sub = rec(entry)
+    if (str(sub['type']) !== 'channel.follow') continue
+    if (str(sub['status']) === 'enabled') continue
+    const id = str(sub['id'])
+    if (!id || str(rec(sub['transport'])['session_id']) === keepSessionId) continue
+    ids.push(id)
+  }
+  return ids
+}
+
 /** Where the token for a platform comes from; supplied by the auth session. */
 export type FollowTokenProvider = (
   platformId: string
 ) => Promise<{ token: string; userId: string; scopes: string[] } | null>
+
+/** Whether a subscription attempt landed, and if not, whether the quota is why. */
+type CreateResult = { ok: true } | { ok: false; quota: boolean; why: string }
 
 interface Connection {
   socket: WebSocket
@@ -132,6 +167,8 @@ export class TwitchEventSub extends EventEmitter {
   private pending = new Map<string, NodeJS.Timeout>()
   /** How many such attempts in a row, so the backoff still grows. */
   private misses = new Map<string, number>()
+  /** The warning currently showing per platform, so it is not repeated. */
+  private warned = new Map<string, string>()
 
   constructor(tokens: FollowTokenProvider) {
     super()
@@ -220,12 +257,20 @@ export class TwitchEventSub extends EventEmitter {
     if (!platform) return
 
     switch (frame.type) {
-      case 'welcome':
-        conn.attempts = 0
-        this.misses.delete(platformId)
+      case 'welcome': {
         this.armKeepalive(platformId, conn, frame.keepaliveSec)
-        await this.subscribe(platformId, frame.sessionId)
+        // The backoff resets when the subscription is live, not when the socket
+        // opens. Resetting on the socket alone turned a refused subscription
+        // into a hot loop that never widened: Twitch closes a session holding
+        // no subscriptions after ten seconds, and the reconnect that followed
+        // counted as a first attempt every time, so this retried roughly every
+        // twelve seconds for as long as the app was left running.
+        if (await this.subscribe(platformId, frame.sessionId)) {
+          conn.attempts = 0
+          this.misses.delete(platformId)
+        }
         break
+      }
 
       case 'keepalive':
         this.armKeepalive(platformId, conn)
@@ -309,44 +354,121 @@ export class TwitchEventSub extends EventEmitter {
    *
    * `moderator_user_id` is the broadcaster themselves: Hydracast reads follows
    * for the account that logged in, never for anyone else's channel.
+   *
+   * Reports whether the subscription is live, because the reconnect backoff
+   * keys off that rather than off the socket having opened.
    */
-  private async subscribe(platformId: string, sessionId: string): Promise<void> {
+  private async subscribe(platformId: string, sessionId: string): Promise<boolean> {
     const platform = this.wanted.get(platformId)
     const auth = await this.tokens(platformId)
-    if (!platform || !auth) return
+    if (!platform || !auth) return false
 
     try {
-      const res = await browserFetch(SUBSCRIPTIONS_URL, {
-        method: 'POST',
-        headers: {
-          ...BROWSER_HEADERS,
-          'client-id': TWITCH_CLIENT_ID,
-          authorization: `Bearer ${auth.token}`,
-          'content-type': 'application/json'
-        },
-        body: JSON.stringify({
-          type: 'channel.follow',
-          version: '2',
-          condition: {
-            broadcaster_user_id: auth.userId,
-            moderator_user_id: auth.userId
-          },
-          transport: { method: 'websocket', session_id: sessionId }
-        })
-      })
-      if (!res.ok) {
-        const body = rec(JSON.parse((await res.text()) || '{}'))
-        this.emit(
-          'log',
-          'warn',
-          `${platform.name}: follower alerts unavailable - ${str(body['message']) || `HTTP ${res.status}`}`
-        )
-        return
+      let result = await this.createSubscription(auth, sessionId)
+
+      // Clearing the subscriptions of dead sockets is the only way out of a
+      // full quota, and doing it here beats telling the user to restart.
+      if (!result.ok && result.quota) {
+        const cleared = await this.purgeStale(auth, sessionId)
+        if (cleared > 0) {
+          const many = cleared === 1 ? '' : 's'
+          const note = `${platform.name}: cleared ${cleared} stale follow subscription${many}`
+          this.emit('log', 'info', note)
+          result = await this.createSubscription(auth, sessionId)
+        }
       }
-      this.emit('log', 'info', `${platform.name}: follower alerts active`)
+
+      if (result.ok) {
+        this.warned.delete(platformId)
+        this.emit('log', 'info', `${platform.name}: follower alerts active`)
+        return true
+      }
+      const why = result.why
+      this.warnOnce(platformId, `${platform.name}: follower alerts unavailable - ${why}`)
+      return false
     } catch (err) {
-      this.emit('log', 'warn', `${platform.name} follows: ${(err as Error).message}`)
+      this.warnOnce(platformId, `${platform.name} follows: ${describeNetworkError(err)}`)
+      return false
     }
+  }
+
+  /** One attempt at creating the subscription, with any refusal classified. */
+  private async createSubscription(
+    auth: { token: string; userId: string },
+    sessionId: string
+  ): Promise<CreateResult> {
+    const res = await browserFetch(SUBSCRIPTIONS_URL, {
+      method: 'POST',
+      headers: {
+        ...BROWSER_HEADERS,
+        'client-id': TWITCH_CLIENT_ID,
+        authorization: `Bearer ${auth.token}`,
+        'content-type': 'application/json'
+      },
+      body: JSON.stringify({
+        type: 'channel.follow',
+        version: '2',
+        condition: { broadcaster_user_id: auth.userId, moderator_user_id: auth.userId },
+        transport: { method: 'websocket', session_id: sessionId }
+      })
+    })
+    if (res.ok) return { ok: true }
+
+    let body: Record<string, unknown> = {}
+    try {
+      body = rec(JSON.parse((await res.text()) || '{}'))
+    } catch {
+      /* An error page rather than JSON; the status still carries the meaning */
+    }
+    const why = str(body['message']) || `HTTP ${res.status}`
+    // 409 is Twitch's own code for a full quota, but the wording is what was
+    // actually seen in the wild, so either one counts.
+    return { ok: false, quota: res.status === 409 || /maximum/i.test(why), why }
+  }
+
+  /**
+   * Deletes the follow subscriptions of sockets that are already gone.
+   *
+   * Reports how many went, so the caller only bothers retrying when the
+   * attempt actually freed something up.
+   */
+  private async purgeStale(auth: { token: string }, sessionId: string): Promise<number> {
+    const headers = {
+      ...BROWSER_HEADERS,
+      'client-id': TWITCH_CLIENT_ID,
+      authorization: `Bearer ${auth.token}`
+    }
+    const res = await browserFetch(`${SUBSCRIPTIONS_URL}?type=channel.follow`, { headers })
+    if (!res.ok) return 0
+
+    let listed: unknown
+    try {
+      listed = JSON.parse((await res.text()) || '{}')
+    } catch {
+      return 0
+    }
+
+    let cleared = 0
+    for (const id of staleSubscriptions(listed, sessionId)) {
+      const url = `${SUBSCRIPTIONS_URL}?id=${encodeURIComponent(id)}`
+      const gone = await browserFetch(url, { method: 'DELETE', headers })
+      if (gone.ok) cleared++
+    }
+    return cleared
+  }
+
+  /**
+   * Logs a warning unless it is the one already showing.
+   *
+   * The refused subscription this was written for repeated an identical line
+   * every twelve seconds for hours, burying everything else in the log -
+   * including whatever would have explained it. A different reason still gets
+   * through, and a success clears the slate.
+   */
+  private warnOnce(platformId: string, message: string): void {
+    if (this.warned.get(platformId) === message) return
+    this.warned.set(platformId, message)
+    this.emit('log', 'warn', message)
   }
 
   private dropConnection(platformId: string): void {
@@ -354,6 +476,7 @@ export class TwitchEventSub extends EventEmitter {
     if (timer) clearTimeout(timer)
     this.pending.delete(platformId)
     this.misses.delete(platformId)
+    this.warned.delete(platformId)
 
     const conn = this.connections.get(platformId)
     if (!conn) return
