@@ -24,6 +24,10 @@ const SUBSCRIPTIONS_URL = 'https://api.twitch.tv/helix/eventsub/subscriptions'
 
 /** Reading a channel's followers is gated behind a moderator scope. */
 export const FOLLOWS_SCOPE = 'moderator:read:followers'
+/** New subs, resubs and gift batches all sit behind this one. */
+export const SUBS_SCOPE = 'channel:read:subscriptions'
+/** Cheers. Raids need nothing. */
+export const BITS_SCOPE = 'bits:read'
 
 const rec = (v: unknown): Record<string, unknown> =>
   v && typeof v === 'object' ? (v as Record<string, unknown>) : {}
@@ -36,6 +40,8 @@ export type Frame =
   | {
       type: 'notification'
       subscriptionType: string
+      /** Twitch's own id for this delivery - unique, and stable if it repeats. */
+      messageId: string
       event: Record<string, unknown>
     }
   | { type: 'reconnect'; url: string }
@@ -81,6 +87,7 @@ export function readFrame(raw: unknown): Frame {
     return {
       type: 'notification',
       subscriptionType: str(meta['subscription_type']),
+      messageId: str(meta['message_id']),
       event: rec(payload['event'])
     }
   }
@@ -95,16 +102,18 @@ export function readFrame(raw: unknown): Frame {
  */
 export function readFollow(
   event: Record<string, unknown>,
-  platform: Pick<Platform, 'id'>
+  platform: Pick<Platform, 'id'>,
+  messageId = ''
 ): ActivityEvent | null {
   const actor = str(event['user_name']) || str(event['user_login'])
   if (!actor) return null
   const at = Date.parse(str(event['followed_at']))
+  const when = Number.isFinite(at) ? at : Date.now()
   return {
-    id: `follow-${str(event['user_id']) || actor}-${Number.isFinite(at) ? at : Date.now()}`,
+    id: messageId ? `twitch-${messageId}` : `follow-${str(event['user_id']) || actor}-${when}`,
     platformId: platform.id,
     platformKind: 'twitch',
-    timestamp: Number.isFinite(at) ? at : Date.now(),
+    timestamp: when,
     kind: 'follow',
     actor,
     detail: 'followed'
@@ -112,7 +121,262 @@ export function readFollow(
 }
 
 /**
- * Picks out follow subscriptions left behind by sockets that are already gone.
+ * Twitch's tier codes as a viewer would say them.
+ *
+ * Prime subscriptions arrive as tier 1000 with nothing to distinguish them, so
+ * they read as Tier 1 here rather than being guessed at.
+ */
+function tierName(tier: unknown): string {
+  const code = str(tier)
+  if (code === '2000') return 'Tier 2'
+  if (code === '3000') return 'Tier 3'
+  return 'Tier 1'
+}
+
+const num = (v: unknown): number => {
+  const n = typeof v === 'string' ? Number(v) : v
+  return typeof n === 'number' && Number.isFinite(n) ? n : 0
+}
+
+/** Plural without the "(s)" that makes an alert read like a form letter. */
+const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`
+
+/**
+ * The fields every reader below fills in the same way.
+ *
+ * The id prefers Twitch's message id: it is unique per delivery, and two gift
+ * subs landing in the same millisecond would otherwise collide on a key built
+ * from the actor and the clock.
+ */
+function base(
+  kind: ActivityEvent['kind'],
+  actor: string,
+  platform: Pick<Platform, 'id'>,
+  messageId: string
+): ActivityEvent {
+  return {
+    id: messageId ? `twitch-${messageId}` : `${kind}-${actor}-${Date.now()}`,
+    platformId: platform.id,
+    platformKind: 'twitch',
+    timestamp: Date.now(),
+    kind,
+    actor,
+    detail: ''
+  }
+}
+
+/** An anonymous gifter or cheerer has no name; Twitch says so with a flag. */
+const actorOf = (event: Record<string, unknown>, fallback: string): string =>
+  event['is_anonymous'] === true ? fallback : str(event['user_name']) || str(event['user_login'])
+
+/**
+ * A new subscription.
+ *
+ * Gifted subs also arrive here, once per recipient, alongside the single
+ * `channel.subscription.gift` announcing the batch. Reporting both would show
+ * a twenty-sub gift bomb as twenty-one entries, so the per-recipient copies are
+ * dropped and the batch is what the feed shows.
+ */
+export function readSubscribe(
+  event: Record<string, unknown>,
+  platform: Pick<Platform, 'id'>,
+  messageId = ''
+): ActivityEvent | null {
+  if (event['is_gift'] === true) return null
+  const actor = str(event['user_name']) || str(event['user_login'])
+  if (!actor) return null
+  return {
+    ...base('subscription', actor, platform, messageId),
+    detail: `subscribed at ${tierName(event['tier'])}`
+  }
+}
+
+/** A resubscription, which is the only one carrying a message and a streak. */
+export function readResub(
+  event: Record<string, unknown>,
+  platform: Pick<Platform, 'id'>,
+  messageId = ''
+): ActivityEvent | null {
+  const actor = str(event['user_name']) || str(event['user_login'])
+  if (!actor) return null
+  const months = num(event['cumulative_months'])
+  const streak = num(event['streak_months'])
+  const parts = [`resubscribed at ${tierName(event['tier'])}`]
+  if (months > 0) parts.push(`${plural(months, 'month')} total`)
+  if (streak > 1) parts.push(`${plural(streak, 'month')} in a row`)
+  const text = str(rec(event['message'])['text'])
+  return {
+    ...base('subscription', actor, platform, messageId),
+    detail: parts.join(', '),
+    amount: months || undefined,
+    ...(text ? { message: text } : {})
+  }
+}
+
+/** A gift batch: one event however many subs were given. */
+export function readGift(
+  event: Record<string, unknown>,
+  platform: Pick<Platform, 'id'>,
+  messageId = ''
+): ActivityEvent | null {
+  const actor = actorOf(event, 'Anonymous')
+  if (!actor) return null
+  const total = num(event['total']) || 1
+  const lifetime = num(event['cumulative_total'])
+  const detail = `gifted ${plural(total, `${tierName(event['tier'])} sub`)}`
+  return {
+    ...base('gift', actor, platform, messageId),
+    detail: lifetime > total ? `${detail}, ${lifetime} in total` : detail,
+    amount: total,
+    amountLabel: plural(total, 'sub')
+  }
+}
+
+/** Bits. The message is the cheer text with the cheermotes still in it. */
+export function readCheer(
+  event: Record<string, unknown>,
+  platform: Pick<Platform, 'id'>,
+  messageId = ''
+): ActivityEvent | null {
+  const actor = actorOf(event, 'Anonymous')
+  if (!actor) return null
+  const bits = num(event['bits'])
+  const text = str(event['message'])
+  return {
+    ...base('cheer', actor, platform, messageId),
+    detail: `cheered ${plural(bits, 'bit')}`,
+    amount: bits,
+    amountLabel: plural(bits, 'bit'),
+    ...(text ? { message: text } : {})
+  }
+}
+
+/**
+ * An incoming raid.
+ *
+ * Only ever inbound: the condition below is keyed on `to_broadcaster_user_id`,
+ * so a raid this channel sends elsewhere never reaches the feed.
+ */
+export function readRaid(
+  event: Record<string, unknown>,
+  platform: Pick<Platform, 'id'>,
+  messageId = ''
+): ActivityEvent | null {
+  const actor =
+    str(event['from_broadcaster_user_name']) || str(event['from_broadcaster_user_login'])
+  if (!actor) return null
+  const viewers = num(event['viewers'])
+  return {
+    ...base('raid', actor, platform, messageId),
+    detail: `raided with ${plural(viewers, 'viewer')}`,
+    amount: viewers,
+    amountLabel: plural(viewers, 'viewer')
+  }
+}
+
+/**
+ * One EventSub subscription Hydracast opens, and everything that differs
+ * between them.
+ *
+ * A table rather than a switch because four separate things have to agree per
+ * event type - the scope, the condition shape, the payload reader and the
+ * quota bookkeeping - and keeping them on one line each is what stops a new
+ * event type being added in three places and forgotten in the fourth.
+ */
+export interface EventSpec {
+  type: string
+  version: string
+  /** What the feed gains, for a message a user can act on. */
+  label: string
+  /** Scope Twitch demands, or '' when the broadcaster's own token suffices. */
+  scope: string
+  condition: (userId: string) => Record<string, string>
+  read: (
+    event: Record<string, unknown>,
+    platform: Pick<Platform, 'id'>,
+    messageId: string
+  ) => ActivityEvent | null
+}
+
+const own = (userId: string): Record<string, string> => ({ broadcaster_user_id: userId })
+
+export const EVENT_SPECS: EventSpec[] = [
+  {
+    type: 'channel.follow',
+    version: '2',
+    label: 'follows',
+    scope: FOLLOWS_SCOPE,
+    // The only condition needing a second field: Twitch treats reading
+    // followers as a moderator action, performed here on one's own channel.
+    condition: (id) => ({ broadcaster_user_id: id, moderator_user_id: id }),
+    read: readFollow
+  },
+  {
+    type: 'channel.subscribe',
+    version: '1',
+    label: 'subs',
+    scope: SUBS_SCOPE,
+    condition: own,
+    read: readSubscribe
+  },
+  {
+    type: 'channel.subscription.message',
+    version: '1',
+    label: 'resubs',
+    scope: SUBS_SCOPE,
+    condition: own,
+    read: readResub
+  },
+  {
+    type: 'channel.subscription.gift',
+    version: '1',
+    label: 'gifts',
+    scope: SUBS_SCOPE,
+    condition: own,
+    read: readGift
+  },
+  {
+    type: 'channel.cheer',
+    version: '1',
+    label: 'cheers',
+    scope: BITS_SCOPE,
+    condition: own,
+    read: readCheer
+  },
+  {
+    type: 'channel.raid',
+    version: '1',
+    label: 'raids',
+    // Inbound raids need no scope; the condition alone establishes the right
+    // to read them, because it names the channel receiving the raid.
+    scope: '',
+    condition: (id) => ({ to_broadcaster_user_id: id }),
+    read: readRaid
+  }
+]
+
+/** Every subscription type Hydracast owns, for quota bookkeeping. */
+const OWNED_TYPES = new Set(EVENT_SPECS.map((s) => s.type))
+
+/**
+ * Turns any notification Hydracast subscribed to into a feed entry.
+ *
+ * Returns null for a type with no reader, which is how an event that arrives
+ * after being unsubscribed - or one Twitch adds to an existing type - stays
+ * out of the feed instead of appearing blank.
+ */
+export function readActivity(
+  subscriptionType: string,
+  event: Record<string, unknown>,
+  platform: Pick<Platform, 'id'>,
+  messageId = ''
+): ActivityEvent | null {
+  const spec = EVENT_SPECS.find((s) => s.type === subscriptionType)
+  return spec ? spec.read(event, platform, messageId) : null
+}
+
+/**
+ * Picks out subscriptions left behind by sockets that are already gone.
  *
  * Twitch allows three subscriptions with one type and condition, counts a
  * subscription against that quota until it clears it, and clears it lazily -
@@ -134,7 +398,7 @@ export function staleSubscriptions(body: unknown, keepSessionId: string): string
   const ids: string[] = []
   for (const entry of data) {
     const sub = rec(entry)
-    if (str(sub['type']) !== 'channel.follow') continue
+    if (!OWNED_TYPES.has(str(sub['type']))) continue
     if (str(sub['status']) === 'enabled') continue
     const id = str(sub['id'])
     if (!id || str(rec(sub['transport'])['session_id']) === keepSessionId) continue
@@ -169,6 +433,8 @@ export class TwitchEventSub extends EventEmitter {
   private misses = new Map<string, number>()
   /** The warning currently showing per platform, so it is not repeated. */
   private warned = new Map<string, string>()
+  /** Accounts already told which alerts a reconnect would add. */
+  private hinted = new Set<string>()
 
   constructor(tokens: FollowTokenProvider) {
     super()
@@ -213,14 +479,6 @@ export class TwitchEventSub extends EventEmitter {
       this.retryLater(platformId)
       return
     }
-    if (!auth.scopes.includes(FOLLOWS_SCOPE)) {
-      // Accounts connected before follows existed have no such scope. Say so
-      // once, rather than reconnecting forever against a subscription that
-      // Twitch will refuse every time.
-      this.emit('log', 'info', `${platform.name}: reconnect the account to enable follower alerts`)
-      return
-    }
-
     const socket = new WebSocket(url)
     const conn: Connection = {
       socket,
@@ -276,13 +534,17 @@ export class TwitchEventSub extends EventEmitter {
         this.armKeepalive(platformId, conn)
         break
 
-      case 'notification':
+      case 'notification': {
         this.armKeepalive(platformId, conn)
-        if (frame.subscriptionType === 'channel.follow') {
-          const activity = readFollow(frame.event, platform)
-          if (activity) this.emit('activity', activity)
-        }
+        const activity = readActivity(
+          frame.subscriptionType,
+          frame.event,
+          platform,
+          frame.messageId
+        )
+        if (activity) this.emit('activity', activity)
         break
+      }
 
       case 'reconnect':
         // Twitch hands over a replacement socket and keeps the old one alive
@@ -296,7 +558,7 @@ export class TwitchEventSub extends EventEmitter {
         this.emit(
           'log',
           'warn',
-          `${platform.name}: Twitch revoked follower alerts (${frame.reason || 'unknown'}) - reconnect the account`
+          `${platform.name}: Twitch revoked alerts (${frame.reason || 'unknown'}) - reconnect it`
         )
         this.dropConnection(platformId)
         break
@@ -363,39 +625,75 @@ export class TwitchEventSub extends EventEmitter {
     const auth = await this.tokens(platformId)
     if (!platform || !auth) return false
 
-    try {
-      let result = await this.createSubscription(auth, sessionId)
+    // A token issued before an event type existed simply lacks its scope, and
+    // no amount of retrying adds one. Those are skipped and named once; the
+    // rest still subscribe, so an old login keeps the alerts it always had.
+    const held = (spec: EventSpec): boolean => !spec.scope || auth.scopes.includes(spec.scope)
+    const missing = EVENT_SPECS.filter((spec) => !held(spec))
 
-      // Clearing the subscriptions of dead sockets is the only way out of a
-      // full quota, and doing it here beats telling the user to restart.
-      if (!result.ok && result.quota) {
-        const cleared = await this.purgeStale(auth, sessionId)
-        if (cleared > 0) {
-          const many = cleared === 1 ? '' : 's'
-          const note = `${platform.name}: cleared ${cleared} stale follow subscription${many}`
-          this.emit('log', 'info', note)
-          result = await this.createSubscription(auth, sessionId)
+    try {
+      const live: string[] = []
+      let failed: { spec: EventSpec; why: string }[] = []
+      let quota = false
+
+      for (const spec of EVENT_SPECS.filter(held)) {
+        const result = await this.createSubscription(auth, sessionId, spec)
+        if (result.ok) live.push(spec.label)
+        else {
+          failed.push({ spec, why: result.why })
+          quota = quota || result.quota
         }
       }
 
-      if (result.ok) {
-        this.warned.delete(platformId)
-        this.emit('log', 'info', `${platform.name}: follower alerts active`)
-        return true
+      // Clearing the subscriptions of dead sockets is the only way out of a
+      // full quota, and doing it here beats telling the user to restart.
+      if (quota) {
+        const cleared = await this.purgeStale(auth, sessionId)
+        if (cleared > 0) {
+          const many = cleared === 1 ? '' : 's'
+          this.emit(
+            'log',
+            'info',
+            `${platform.name}: cleared ${cleared} stale subscription${many}`
+          )
+          const retry = failed
+          failed = []
+          for (const { spec } of retry) {
+            const result = await this.createSubscription(auth, sessionId, spec)
+            if (result.ok) live.push(spec.label)
+            else failed.push({ spec, why: result.why })
+          }
+        }
       }
-      const why = result.why
-      this.warnOnce(platformId, `${platform.name}: follower alerts unavailable - ${why}`)
-      return false
+
+      if (live.length > 0) {
+        this.warned.delete(platformId)
+        this.emit('log', 'info', `${platform.name}: alerts active - ${live.join(', ')}`)
+      }
+      if (missing.length > 0 && !this.hinted.has(platformId)) {
+        this.hinted.add(platformId)
+        const adds = missing.map((spec) => spec.label).join(', ')
+        this.emit('log', 'info', `${platform.name}: reconnect the account to add ${adds} alerts`)
+      }
+      if (failed.length > 0) {
+        const which = failed.map((f) => f.spec.label).join(', ')
+        this.warnOnce(platformId, `${platform.name}: ${which} unavailable - ${failed[0].why}`)
+      }
+
+      // One live subscription is enough to keep the socket: Twitch only culls
+      // a session holding none, which is the loop this return value guards.
+      return live.length > 0
     } catch (err) {
-      this.warnOnce(platformId, `${platform.name} follows: ${describeNetworkError(err)}`)
+      this.warnOnce(platformId, `${platform.name} alerts: ${describeNetworkError(err)}`)
       return false
     }
   }
 
-  /** One attempt at creating the subscription, with any refusal classified. */
+  /** One attempt at creating one subscription, with any refusal classified. */
   private async createSubscription(
     auth: { token: string; userId: string },
-    sessionId: string
+    sessionId: string,
+    spec: EventSpec
   ): Promise<CreateResult> {
     const res = await browserFetch(SUBSCRIPTIONS_URL, {
       method: 'POST',
@@ -406,9 +704,9 @@ export class TwitchEventSub extends EventEmitter {
         'content-type': 'application/json'
       },
       body: JSON.stringify({
-        type: 'channel.follow',
-        version: '2',
-        condition: { broadcaster_user_id: auth.userId, moderator_user_id: auth.userId },
+        type: spec.type,
+        version: spec.version,
+        condition: spec.condition(auth.userId),
         transport: { method: 'websocket', session_id: sessionId }
       })
     })
@@ -427,7 +725,11 @@ export class TwitchEventSub extends EventEmitter {
   }
 
   /**
-   * Deletes the follow subscriptions of sockets that are already gone.
+   * Deletes the subscriptions of sockets that are already gone.
+   *
+   * Lists every type rather than the one that hit the quota: the dead session
+   * that filled it held all of them, and clearing one type at a time would
+   * take a reconnect per event type to fully recover.
    *
    * Reports how many went, so the caller only bothers retrying when the
    * attempt actually freed something up.
@@ -438,7 +740,7 @@ export class TwitchEventSub extends EventEmitter {
       'client-id': TWITCH_CLIENT_ID,
       authorization: `Bearer ${auth.token}`
     }
-    const res = await browserFetch(`${SUBSCRIPTIONS_URL}?type=channel.follow`, { headers })
+    const res = await browserFetch(SUBSCRIPTIONS_URL, { headers })
     if (!res.ok) return 0
 
     let listed: unknown
@@ -477,6 +779,7 @@ export class TwitchEventSub extends EventEmitter {
     this.pending.delete(platformId)
     this.misses.delete(platformId)
     this.warned.delete(platformId)
+    this.hinted.delete(platformId)
 
     const conn = this.connections.get(platformId)
     if (!conn) return

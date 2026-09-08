@@ -15,7 +15,17 @@ import {
   buildAuthUrl,
   createPkce
 } from '../src/main/auth/kick'
-import { readFrame, readFollow, staleSubscriptions } from '../src/main/eventsub'
+import {
+  readFrame,
+  readFollow,
+  readActivity,
+  staleSubscriptions,
+  EVENT_SPECS,
+  SUBS_SCOPE,
+  BITS_SCOPE,
+  FOLLOWS_SCOPE
+} from '../src/main/eventsub'
+import { TWITCH_SCOPES } from '../src/main/auth/device'
 import { readKickCategories, readTwitchCategories, readTwitchInfo } from '../src/main/streaminfo'
 import { readKickSendResult } from '../src/main/chat/send'
 import { readKickAuthedCount } from '../src/main/viewers'
@@ -188,6 +198,127 @@ if (notification.type === 'notification') {
 check('a follow with no user is dropped', readFollow({}, { id: 'p' }) === null)
 check('an unknown frame is classified as other', readFrame({}).type === 'other')
 
+// ------------------------------------------------------- audience events -----
+// The feed's whole value is that the detail line reads like something a person
+// would say. These pin the wording and the magnitudes, because a sub that says
+// "subscribed at Tier undefined" is worse than no entry at all.
+
+const P = { id: 'p-twitch' }
+const ev = (type: string, event: Record<string, unknown>, id = 'msg-1') =>
+  readActivity(type, event, P, id)
+
+// Every spec must ask for a scope the app actually requests, or the
+// subscription is refused in the wild and never in a test.
+for (const spec of EVENT_SPECS) {
+  check(
+    `${spec.type} asks only for scopes the app requests`,
+    !spec.scope || TWITCH_SCOPES.includes(spec.scope),
+    spec.scope || '(none needed)'
+  )
+}
+check('subs, resubs and gifts share one scope', SUBS_SCOPE === 'channel:read:subscriptions')
+check('cheers need the bits scope', BITS_SCOPE === 'bits:read')
+check('follows still need the moderator scope', FOLLOWS_SCOPE === 'moderator:read:followers')
+check(
+  'a raid needs no scope at all',
+  EVENT_SPECS.find((s) => s.type === 'channel.raid')?.scope === ''
+)
+check(
+  'a raid is conditioned on arriving, not departing',
+  Object.keys(
+    EVENT_SPECS.find((s) => s.type === 'channel.raid')!.condition('42')
+  ).join(',') === 'to_broadcaster_user_id'
+)
+
+const newSub = ev('channel.subscribe', { user_name: 'Ana', tier: '2000', is_gift: false })
+check('a new sub is read', newSub?.kind === 'subscription', String(newSub?.kind))
+check('the tier is spelled out', newSub?.detail === 'subscribed at Tier 2', newSub?.detail)
+check('the id comes from the message id', newSub?.id === 'twitch-msg-1', newSub?.id)
+
+// A gift bomb sends one gift event plus one channel.subscribe per recipient.
+// Reporting both would show a 20-sub bomb as 21 entries.
+check(
+  'the per-recipient copy of a gifted sub is dropped',
+  ev('channel.subscribe', { user_name: 'Ana', tier: '1000', is_gift: true }) === null
+)
+
+const resub = ev('channel.subscription.message', {
+  user_name: 'Bo',
+  tier: '1000',
+  cumulative_months: 8,
+  streak_months: 3,
+  message: { text: 'love the stream' }
+})
+check('a resub counts months', resub?.detail.includes('8 months total'), resub?.detail)
+check('a streak is reported', resub?.detail.includes('3 months in a row'), resub?.detail)
+check('the resub message is carried', resub?.message === 'love the stream')
+check(
+  'a one-month streak is not called a streak',
+  !ev('channel.subscription.message', {
+    user_name: 'Bo',
+    tier: '1000',
+    cumulative_months: 1,
+    streak_months: 1
+  })?.detail.includes('in a row')
+)
+
+const gift = ev('channel.subscription.gift', {
+  user_name: 'Cy',
+  tier: '1000',
+  total: 20,
+  cumulative_total: 55
+})
+check('a gift batch is one entry', gift?.kind === 'gift', String(gift?.kind))
+check('the batch size is in the detail', gift?.detail.includes('20 Tier 1 subs'), gift?.detail)
+check('the lifetime total is kept', gift?.detail.includes('55 in total'), gift?.detail)
+check('the batch size is the amount', gift?.amount === 20, String(gift?.amount))
+check(
+  'a single gift is not pluralised',
+  ev('channel.subscription.gift', { user_name: 'Cy', tier: '1000', total: 1 })?.detail ===
+    'gifted 1 Tier 1 sub'
+)
+check(
+  'an anonymous gifter is named, not blank',
+  ev('channel.subscription.gift', { is_anonymous: true, tier: '1000', total: 2 })?.actor ===
+    'Anonymous'
+)
+
+const cheer = ev('channel.cheer', { user_name: 'Di', bits: 500, message: 'take my bits' })
+check('a cheer counts bits', cheer?.detail === 'cheered 500 bits', cheer?.detail)
+check('the bits are the amount', cheer?.amount === 500, String(cheer?.amount))
+check('the cheer label is set', cheer?.amountLabel === '500 bits', cheer?.amountLabel)
+check('the cheer message is carried', cheer?.message === 'take my bits')
+check(
+  'one bit is singular',
+  ev('channel.cheer', { user_name: 'Di', bits: 1 })?.detail === 'cheered 1 bit'
+)
+
+const raid = ev('channel.raid', { from_broadcaster_user_name: 'Eve', viewers: 42 })
+check('a raid names the raider', raid?.actor === 'Eve', raid?.actor)
+check('a raid counts viewers', raid?.detail === 'raided with 42 viewers', raid?.detail)
+check('the raid size is the amount', raid?.amount === 42, String(raid?.amount))
+
+// Twitch sends numbers as numbers, but a string would silently become NaN and
+// render as "cheered NaN bits" rather than failing loudly.
+check(
+  'a numeric field arriving as a string still counts',
+  ev('channel.cheer', { user_name: 'Di', bits: '300' })?.amount === 300
+)
+
+check('an event with no actor is dropped', ev('channel.cheer', { bits: 5 }) === null)
+check('an unsubscribed type yields nothing', ev('channel.ban', { user_name: 'F' }) === null)
+check(
+  'the notification frame carries the message id',
+  (readFrame({
+    metadata: {
+      message_type: 'notification',
+      subscription_type: 'channel.cheer',
+      message_id: 'm9'
+    },
+    payload: { event: { user_name: 'G', bits: 1 } }
+  }) as { messageId: string }).messageId === 'm9'
+)
+
 // ------------------------------------------------------ stale subscriptions --
 // The bug these pin: Twitch caps follow subscriptions at three per condition
 // and keeps counting one long after the socket that owned it is gone. After a
@@ -210,7 +341,7 @@ const doomed = staleSubscriptions(
       sub('dead-2', 'websocket_failed_ping_pong', 'old-b'),
       sub('live', 'enabled', 'other-client'),
       sub('mine', 'websocket_disconnected', 'now'),
-      sub('other-type', 'websocket_disconnected', 'old-c', 'channel.raid')
+      sub('other-type', 'websocket_disconnected', 'old-c', 'stream.online')
     ]
   },
   'now'
@@ -223,7 +354,9 @@ check(
 )
 check('an enabled subscription is left alone', !doomed.includes('live'))
 check('the current session is never cleared', !doomed.includes('mine'))
-check('other subscription types are untouched', !doomed.includes('other-type'))
+// A type Hydracast does not subscribe to belongs to something else using the
+// same account, and deleting it would break a tool the user did not ask about.
+check('subscriptions the app does not own are untouched', !doomed.includes('other-type'))
 
 // A failed list must clear nothing rather than everything: the delete loop runs
 // straight off this, so an unreadable answer has to look like an empty one.

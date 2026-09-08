@@ -41,12 +41,30 @@ const REVOKE_URL = 'https://id.twitch.tv/oauth2/revoke'
  * asks for permissions the app does not use is both harder to trust and harder
  * to justify; device flow makes adding a scope later a one-click re-auth.
  */
+/**
+ * Everything Hydracast will ever ask Twitch for, requested in one go.
+ *
+ * Deliberately ahead of the features that use them. Adding a scope later means
+ * every existing login is missing it, and a token cannot gain a scope without
+ * the user disconnecting and reconnecting the account by hand - so a scope
+ * added per feature is a reconnect demanded per feature. Worse, the app has no
+ * way to tell "you never had this" from "this broke": follower alerts once sat
+ * dead behind exactly this gap, and the only trace was a single info line.
+ *
+ * Twitch shows the whole list on the consent screen, so the cost of asking
+ * early is one honest prompt. The cost of asking late is paid by every user.
+ */
 export const TWITCH_SCOPES = [
   'channel:read:stream_key',
   'user:write:chat',
   // Follows never reach the anonymous IRC connection, so the activity feed
   // needs EventSub, and EventSub gates them behind a moderator scope.
   'moderator:read:followers',
+  // Subscriptions, resubs and gift bombs - all three ride on this one scope.
+  'channel:read:subscriptions',
+  // Cheers. Raids need no scope at all when the raid is arriving at your own
+  // channel, which is the only direction Hydracast reads.
+  'bits:read',
   // Setting the title and category from Hydracast rather than the dashboard.
   'channel:manage:broadcast'
 ]
