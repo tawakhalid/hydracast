@@ -404,18 +404,79 @@ const backlog = readBrokerFrame({
   ]
 })
 check('a backlog yields every follow', backlog.length === 2, String(backlog.length))
-check('backlog order is preserved', backlog[0].followerName === 'Ada')
+check('backlog order is preserved', backlog[0].actor === 'Ada', backlog[0].actor)
 
 const pushed = readBrokerFrame({
   type: 'follow',
   event: { id: 'm3', at: 3000, followerName: 'Hopper', followerId: '9' }
 })
 check('a live push yields one follow', pushed.length === 1)
-check('the follower name is read', pushed[0].followerName === 'Hopper')
+check('the follower name is read', pushed[0].actor === 'Hopper', pushed[0].actor)
+check('a frame with no kind is treated as a follow', pushed[0].kind === 'followed')
 
 // A frame with no name is unusable; passing it on would put a blank row in the
 // activity feed rather than showing nothing.
 check('a nameless follow is dropped', readBrokerFrame({ type: 'follow', event: {} }).length === 0)
+
+// ------------------------------------------------- kick subs and gifts -----
+// The broker and the app ship separately and update on their own schedules, so
+// each has to cope with the other being the older one. The fixtures above are
+// deliberately in the old shape - `followerName`, no `kind` - because that is
+// exactly what an install running against a broker deployed before subs
+// existed still receives, and reading it as anything but a follow would put
+// invented subscriptions in a real feed.
+
+const relayed = (event: Record<string, unknown>) =>
+  readBrokerFrame({ type: 'event', event })[0]
+
+const kickSub = relayed({ id: 's1', at: 10, kind: 'sub', actor: 'Ada', actorId: '7', amount: 3 })
+check('a sub frame is read', kickSub?.kind === 'sub', String(kickSub?.kind))
+const subActivity = toActivity(kickSub, 'p-kick')
+check('a kick sub becomes a subscription', subActivity.kind === 'subscription')
+check(
+  'the month count is shown',
+  subActivity.detail === 'subscribed for 3 months',
+  subActivity.detail
+)
+check(
+  'a one-month sub says nothing about months',
+  toActivity(
+    relayed({ id: 's2', at: 10, kind: 'sub', actor: 'Bo', amount: 1 }),
+    'p-kick'
+  ).detail === 'subscribed'
+)
+
+const kickResub = toActivity(
+  relayed({ id: 's3', at: 10, kind: 'resub', actor: 'Cy', amount: 12 }),
+  'p-kick'
+)
+check('a resub is a subscription too', kickResub.kind === 'subscription')
+check('a resub counts months', kickResub.detail === 'resubscribed, 12 months', kickResub.detail)
+
+const kickGift = toActivity(
+  relayed({ id: 'g1', at: 10, kind: 'gift', actor: 'Di', amount: 5 }),
+  'p-kick'
+)
+check('a gift batch is a gift', kickGift.kind === 'gift')
+check('the batch size is shown', kickGift.detail === 'gifted 5 subs', kickGift.detail)
+check('the batch size is the amount', kickGift.amount === 5, String(kickGift.amount))
+check('the gift label is set', kickGift.amountLabel === '5 subs', kickGift.amountLabel)
+check(
+  'a single gift is not pluralised',
+  toActivity(relayed({ id: 'g2', at: 10, kind: 'gift', actor: 'Di', amount: 1 }), 'p-kick')
+    .detail === 'gifted 1 sub'
+)
+
+// An older app ignores the frame name new kinds arrive under. This is the app
+// side of that contract: an unrecognised kind must not become a follow.
+check(
+  'an unknown kind falls back to a follow rather than vanishing',
+  relayed({ id: 'x1', at: 10, kind: 'raid', actor: 'Eve' })?.kind === 'followed'
+)
+check(
+  'an event frame with no actor is dropped',
+  readBrokerFrame({ type: 'event', event: { id: 'x2', kind: 'sub' } }).length === 0
+)
 check('an unknown frame yields nothing', readBrokerFrame({ type: 'hello' }).length === 0)
 check('a malformed frame yields nothing', readBrokerFrame(null).length === 0)
 

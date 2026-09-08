@@ -1,29 +1,74 @@
 /**
- * Kick follower events, and the one piece of state this broker holds.
+ * Kick audience events, and the one piece of state this broker holds.
  *
  * Kick only delivers events by webhook to a public HTTPS URL, so a desktop app
- * cannot receive them directly - which is why follows were the one audience
- * event Hydracast could not show for Kick. The broker already exists to hold
- * the client secret, so it is also the only public address Hydracast has.
+ * cannot receive them directly - which is why these were the audience events
+ * Hydracast could not show for Kick. The broker already exists to hold the
+ * client secret, so it is also the only public address Hydracast has.
  *
  * This is a relay with a short memory, not a store: each channel keeps at most
- * the last few dozen follows for a few hours so an app that was closed when
- * someone followed still sees it, and nothing else is retained. Follower names
+ * the last few dozen events for a few hours so an app that was closed when
+ * someone followed still sees it, and nothing else is retained. Viewer names
  * are the only personal data here and they expire on their own.
  */
 
-/** How many recent follows a channel keeps. */
+/** How many recent events a channel keeps. */
 const MAX_EVENTS = 50
 
 /** How long an unread event is worth keeping. */
 const TTL_MS = 6 * 60 * 60 * 1000
 
-export interface FollowEvent {
+/** What happened. Follows came first, which is why they are the default. */
+export type RelayKind = 'followed' | 'sub' | 'resub' | 'gift'
+
+/**
+ * One relayed event.
+ *
+ * The shape is additive on purpose. Hydracast is published free and installs
+ * update on their own schedule, so this broker always has older apps talking
+ * to it - apps that know only `followerName` and only the `follow` frame. Two
+ * rules keep them working:
+ *
+ *  - `followerName` is filled in for follows and left empty for everything
+ *    else, so an older app drops what it cannot describe rather than
+ *    announcing a subscription as a follow;
+ *  - non-follow events go out under a frame type older apps ignore.
+ *
+ * Neither costs anything here, and breaking either one silently corrupts the
+ * activity feed of every install that has not updated.
+ */
+export interface RelayEvent {
   /** Kick's own message id, so a redelivery is recognisable. */
   id: string
   at: number
+  /** Set for follows only - see above. */
   followerName: string
   followerId: string
+  kind: RelayKind
+  /** Who caused it: the follower, subscriber, or gifter. */
+  actor: string
+  actorId: string
+  /** Months for a subscription, subs given for a gift batch; 0 when moot. */
+  amount: number
+}
+
+/** Kept as the old name so existing imports keep reading. */
+export type FollowEvent = RelayEvent
+
+/**
+ * Fills in what an event stored by an earlier broker had no field for.
+ *
+ * Events outlive a deploy by up to the TTL above, so the first few hours after
+ * a release are served partly from records written by the previous version.
+ */
+function normalise(e: RelayEvent): RelayEvent {
+  return {
+    ...e,
+    kind: e.kind ?? 'followed',
+    actor: e.actor || e.followerName || '',
+    actorId: e.actorId || e.followerId || '',
+    amount: typeof e.amount === 'number' ? e.amount : 0
+  }
 }
 
 /**
@@ -42,23 +87,26 @@ export class KickChannel {
     this.state = state
   }
 
-  private async recent(): Promise<FollowEvent[]> {
-    const stored = (await this.state.storage.get<FollowEvent[]>('events')) ?? []
+  private async recent(): Promise<RelayEvent[]> {
+    const stored = (await this.state.storage.get<RelayEvent[]>('events')) ?? []
     const cutoff = Date.now() - TTL_MS
-    return stored.filter((e) => e.at >= cutoff)
+    return stored.filter((e) => e.at >= cutoff).map(normalise)
   }
 
   async fetch(req: Request): Promise<Response> {
     const url = new URL(req.url)
 
     if (url.pathname === '/ingest') {
-      const event = (await req.json()) as FollowEvent
+      const event = normalise((await req.json()) as RelayEvent)
       const events = await this.recent()
-      // Kick retries deliveries, so the same follow can arrive twice.
+      // Kick retries deliveries, so the same event can arrive twice.
       if (!events.some((e) => e.id === event.id)) {
         events.push(event)
         await this.state.storage.put('events', events.slice(-MAX_EVENTS))
-        const payload = JSON.stringify({ type: 'follow', event })
+        // Follows keep the frame name they have always had; anything else goes
+        // out under one an older app ignores rather than misreads.
+        const frame = event.kind === 'followed' ? 'follow' : 'event'
+        const payload = JSON.stringify({ type: frame, event })
         for (const socket of this.sockets) {
           try {
             socket.send(payload)
@@ -178,20 +226,78 @@ export function readFollowed(
   body: unknown,
   messageId: string,
   now = Date.now()
-): { broadcasterId: string; event: FollowEvent } | null {
+): { broadcasterId: string; event: RelayEvent } | null {
+  return readEvent('channel.followed', body, messageId, now)
+}
+
+/** Kick's webhook types, mapped to what the feed calls them. */
+const KICK_EVENT_KINDS: Record<string, RelayKind> = {
+  'channel.followed': 'followed',
+  'channel.subscription.new': 'sub',
+  'channel.subscription.renewal': 'resub',
+  'channel.subscription.gifts': 'gift'
+}
+
+/** The types this broker asks Kick for, and therefore accepts. */
+export const KICK_EVENT_TYPES = Object.keys(KICK_EVENT_KINDS)
+
+const nameOf = (v: unknown): string => String(rec(v)['username'] ?? '')
+const idOf = (v: unknown): string => String(rec(v)['user_id'] ?? '')
+
+/**
+ * Turns one Kick webhook into a relayable event.
+ *
+ * Each type names its actor in a different field - `follower`, `subscriber`,
+ * `gifter` - and a gift batch names its size only by how many giftees it
+ * lists, so there is no shared shape to lean on.
+ */
+export function readEvent(
+  type: string,
+  body: unknown,
+  messageId: string,
+  now = Date.now()
+): { broadcasterId: string; event: RelayEvent } | null {
+  const kind = KICK_EVENT_KINDS[type]
+  if (!kind) return null
+
   const b = rec(body)
-  const broadcaster = rec(b['broadcaster'])
-  const follower = rec(b['follower'])
-  const broadcasterId = String(broadcaster['user_id'] ?? '')
-  const followerName = String(follower['username'] ?? '')
-  if (!broadcasterId || !followerName) return null
+  const broadcasterId = idOf(b['broadcaster'])
+  if (!broadcasterId) return null
+
+  let actor = ''
+  let actorId = ''
+  let amount = 0
+
+  if (kind === 'followed') {
+    actor = nameOf(b['follower'])
+    actorId = idOf(b['follower'])
+  } else if (kind === 'gift') {
+    // A gifter who chose to stay anonymous still deserves an entry; only the
+    // name is missing, and the batch is the thing worth showing.
+    actor = nameOf(b['gifter']) || 'Anonymous'
+    actorId = idOf(b['gifter'])
+    amount = Array.isArray(b['giftees']) ? (b['giftees'] as unknown[]).length : 0
+  } else {
+    actor = nameOf(b['subscriber'])
+    actorId = idOf(b['subscriber'])
+    const months = Number(b['duration'])
+    amount = Number.isFinite(months) && months > 0 ? months : 0
+  }
+
+  if (!actor) return null
   return {
     broadcasterId,
     event: {
       id: messageId,
       at: now,
-      followerName,
-      followerId: String(follower['user_id'] ?? '')
+      // Filled in for follows alone, so an app that predates the other kinds
+      // discards them instead of calling a subscription a follow.
+      followerName: kind === 'followed' ? actor : '',
+      followerId: kind === 'followed' ? actorId : '',
+      kind,
+      actor,
+      actorId,
+      amount
     }
   }
 }

@@ -27,58 +27,124 @@ export type KickTokenProvider = (
   platformId: string
 ) => Promise<{ token: string; scopes: string[] } | null>
 
+/**
+ * The webhooks Hydracast asks Kick to deliver.
+ *
+ * All four ride on the one `events:subscribe` scope already requested, so
+ * unlike Twitch this needs no reconnect from anyone.
+ */
+const KICK_EVENTS = [
+  'channel.followed',
+  'channel.subscription.new',
+  'channel.subscription.renewal',
+  'channel.subscription.gifts'
+]
+
 const rec = (v: unknown): Record<string, unknown> =>
   v && typeof v === 'object' ? (v as Record<string, unknown>) : {}
 const str = (v: unknown): string => (typeof v === 'string' ? v : '')
 
-/** One follow as the broker relays it. */
+/** What the broker says happened. */
+export type BrokerKind = 'followed' | 'sub' | 'resub' | 'gift'
+
+const KINDS: BrokerKind[] = ['followed', 'sub', 'resub', 'gift']
+
+/** One event as the broker relays it. */
 export interface BrokerFollow {
   id: string
   at: number
-  followerName: string
-  followerId: string
+  kind: BrokerKind
+  /** Who caused it: the follower, subscriber, or gifter. */
+  actor: string
+  actorId: string
+  /** Months for a subscription, subs given for a gift batch; 0 when moot. */
+  amount: number
 }
 
 /**
  * Reads a frame from the broker.
  *
- * Two shapes: a backlog sent on connect, covering follows that arrived while
+ * Two shapes: a backlog sent on connect, covering events that arrived while
  * the app was shut, and single events pushed live afterwards.
+ *
+ * Tolerant of a broker older than this app, because the two are deployed
+ * separately and there is no moment when they are guaranteed to match.
  */
 export function readBrokerFrame(raw: unknown): BrokerFollow[] {
   const msg = rec(raw)
   const one = (v: unknown): BrokerFollow | null => {
     const e = rec(v)
-    const name = str(e['followerName'])
-    if (!name) return null
+    // `actor` is the field a current broker sets; `followerName` is what one
+    // built before other event kinds existed sent, and is still the only field
+    // a follow relayed by an older deploy carries.
+    const actor = str(e['actor']) || str(e['followerName'])
+    if (!actor) return null
+    const kind = str(e['kind'])
     return {
       id: str(e['id']),
       at: typeof e['at'] === 'number' ? (e['at'] as number) : Date.now(),
-      followerName: name,
-      followerId: str(e['followerId'])
+      kind: KINDS.includes(kind as BrokerKind) ? (kind as BrokerKind) : 'followed',
+      actor,
+      actorId: str(e['actorId']) || str(e['followerId']),
+      amount: typeof e['amount'] === 'number' ? (e['amount'] as number) : 0
     }
   }
   if (msg['type'] === 'backlog') {
     const events = Array.isArray(msg['events']) ? msg['events'] : []
     return events.map(one).filter((e): e is BrokerFollow => !!e)
   }
-  if (msg['type'] === 'follow') {
+  // 'follow' is the original frame name and still carries follows; 'event'
+  // carries everything added since.
+  if (msg['type'] === 'follow' || msg['type'] === 'event') {
     const single = one(msg['event'])
     return single ? [single] : []
   }
   return []
 }
 
-/** Turns a relayed follow into a feed entry. */
+/** Plural without the "(s)" that makes an alert read like a form letter. */
+const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`
+
+/** How each relayed kind reads in the feed. */
+function describe(event: BrokerFollow): { kind: ActivityEvent['kind']; detail: string } {
+  switch (event.kind) {
+    case 'sub':
+      return {
+        kind: 'subscription',
+        detail: event.amount > 1 ? `subscribed for ${plural(event.amount, 'month')}` : 'subscribed'
+      }
+    case 'resub':
+      return {
+        kind: 'subscription',
+        detail: event.amount > 0 ? `resubscribed, ${plural(event.amount, 'month')}` : 'resubscribed'
+      }
+    case 'gift':
+      return {
+        kind: 'gift',
+        detail: `gifted ${plural(event.amount || 1, 'sub')}`
+      }
+    default:
+      return { kind: 'follow', detail: 'followed' }
+  }
+}
+
+/** Turns a relayed event into a feed entry. */
 export function toActivity(follow: BrokerFollow, platformId: string): ActivityEvent {
+  const { kind, detail } = describe(follow)
   return {
-    id: `kick-follow-${follow.id || follow.followerId || follow.followerName}`,
+    // The id keeps its original prefix whatever the kind: it exists to survive
+    // a redelivery, and changing it would double up events already on screen.
+    id: `kick-follow-${follow.id || follow.actorId || follow.actor}`,
     platformId,
     platformKind: 'kick',
     timestamp: follow.at,
-    kind: 'follow',
-    actor: follow.followerName,
-    detail: 'followed'
+    kind,
+    actor: follow.actor,
+    detail,
+    ...(follow.amount > 0 && follow.kind === 'gift'
+      ? { amount: follow.amount, amountLabel: plural(follow.amount, 'sub') }
+      : {}),
+    ...(follow.amount > 0 && follow.kind !== 'gift' ? { amount: follow.amount } : {})
   }
 }
 
@@ -235,7 +301,7 @@ export class KickFollows extends EventEmitter {
           'content-type': 'application/json'
         },
         body: JSON.stringify({
-          events: [{ name: 'channel.followed', version: 1 }],
+          events: KICK_EVENTS.map((name) => ({ name, version: 1 })),
           method: 'webhook'
         })
       })
@@ -257,7 +323,9 @@ export class KickFollows extends EventEmitter {
       this.emit(
         'log',
         'warn',
-        `${platform.name}: could not subscribe to follows - ${str(body['message']) || `HTTP ${res.status}`}`
+        `${platform.name}: could not subscribe to alerts - ${
+          str(body['message']) || `HTTP ${res.status}`
+        }`
       )
       return 'failed'
     } catch (err) {

@@ -21,7 +21,7 @@
  * cached, or persisted - the only long-lived secret here is the app's own.
  */
 
-import { KickChannel, readFollowed, verifySignature } from './events'
+import { KickChannel, readEvent, verifySignature } from './events'
 
 export { KickChannel }
 
@@ -162,29 +162,32 @@ export default {
       // not retry a delivery we will refuse identically next time.
       if (!ok) return json({ error: 'bad_signature' }, 401)
 
-      if (req.headers.get('Kick-Event-Type') !== 'channel.followed') {
-        // Subscribed to nothing else, but acknowledge so Kick stops retrying.
-        return new Response(null, { status: 204 })
-      }
-
       let parsed: unknown
       try {
         parsed = JSON.parse(raw)
       } catch {
         return json({ error: 'bad_request' }, 400)
       }
-      const followed = readFollowed(parsed, req.headers.get('Kick-Event-Message-Id') ?? '')
-      if (!followed) return json({ error: 'unrecognised_payload' }, 400)
 
-      const stub = env.KICK_CHANNELS.get(env.KICK_CHANNELS.idFromName(followed.broadcasterId))
+      const relayed = readEvent(
+        req.headers.get('Kick-Event-Type') ?? '',
+        parsed,
+        req.headers.get('Kick-Event-Message-Id') ?? ''
+      )
+      // An unrecognised type is acknowledged rather than refused: Kick retries
+      // anything it does not get a 2xx for, and a type this broker has no
+      // reader for will be refused identically on every attempt.
+      if (!relayed) return new Response(null, { status: 204 })
+
+      const stub = env.KICK_CHANNELS.get(env.KICK_CHANNELS.idFromName(relayed.broadcasterId))
       await stub.fetch('https://do/ingest', {
         method: 'POST',
-        body: JSON.stringify(followed.event)
+        body: JSON.stringify(relayed.event)
       })
       return new Response(null, { status: 204 })
     }
 
-    /** The app's live feed of its own channel's follows. */
+    /** The app's live feed of its own channel's audience events. */
     if (req.method === 'GET' && pathname === '/kick/stream') {
       const url = new URL(req.url)
       const token =
