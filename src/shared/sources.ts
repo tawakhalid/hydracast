@@ -7,7 +7,7 @@
  * listed - there is deliberately nothing here that the compositor ignores.
  */
 import type { SceneSource, SourceKind } from './studio'
-import { ANIMATIONS } from './studio'
+import { ANIMATIONS, TEXT_EFFECTS } from './studio'
 
 export type FieldType =
   | 'text'
@@ -79,6 +79,19 @@ const textStyle: SourceField[] = [
       { value: 'right', label: 'Right' }
     ]
   },
+  {
+    key: 'valign',
+    label: 'Vertical alignment',
+    type: 'select',
+    half: true,
+    options: [
+      { value: 'top', label: 'Top' },
+      { value: 'middle', label: 'Middle' },
+      { value: 'bottom', label: 'Bottom' }
+    ],
+    // Text that hugs its box has no room to sit anywhere else in it.
+    showIf: (s) => s.kind !== 'text' || !!s.fromFile
+  },
   { key: 'bold', label: 'Bold', type: 'toggle', half: true },
   { key: 'italic', label: 'Italic', type: 'toggle', half: true },
   { key: 'uppercase', label: 'Uppercase', type: 'toggle', half: true },
@@ -128,7 +141,9 @@ const feed: SourceField[] = [
     hint: '0 keeps each line until newer ones push it off.'
   },
   { key: 'showPlatform', label: 'Show the platform name', type: 'toggle' },
-  ...textStyle.filter((f) => f.key !== 'align' && f.key !== 'gradient' && f.key !== 'color2')
+  ...textStyle.filter(
+    (f) => f.key !== 'align' && f.key !== 'valign' && f.key !== 'gradient' && f.key !== 'color2'
+  )
 ]
 
 const animationMs: SourceField = {
@@ -250,7 +265,13 @@ export const SOURCE_FIELDS: Record<SourceKind, SourceField[]> = {
       showIf: (s) => s.transition !== 'cut'
     },
     { key: 'loop', label: 'Loop', type: 'toggle', half: true },
-    { key: 'shuffle', label: 'Randomise the order', type: 'toggle', half: true }
+    { key: 'shuffle', label: 'Randomise the order', type: 'toggle', half: true },
+    {
+      key: 'hideWhenDone',
+      label: 'Hide after the last slide',
+      type: 'toggle',
+      showIf: (s) => s.loop === false
+    }
   ],
 
   media: [
@@ -261,6 +282,12 @@ export const SOURCE_FIELDS: Record<SourceKind, SourceField[]> = {
       label: 'Restart when the scene is shown',
       type: 'toggle',
       half: true
+    },
+    {
+      key: 'hideWhenDone',
+      label: 'Show nothing when playback ends',
+      type: 'toggle',
+      showIf: (s) => s.loop === false
     },
     {
       key: 'speed',
@@ -287,6 +314,16 @@ export const SOURCE_FIELDS: Record<SourceKind, SourceField[]> = {
       showIf: (s) => !!s.fromFile,
       hint: 'Re-read every second, so another program can update what is on stream.'
     },
+    {
+      key: 'chatLines',
+      label: 'Show only the last lines',
+      type: 'range',
+      min: 0,
+      max: 30,
+      step: 1,
+      showIf: (s) => !!s.fromFile,
+      hint: '0 shows the whole file. Set it for a log that another program keeps adding to.'
+    },
     ...textStyle
   ],
 
@@ -298,6 +335,7 @@ export const SOURCE_FIELDS: Record<SourceKind, SourceField[]> = {
     { key: 'pageHeight', label: 'Height', type: 'number', min: 64, max: 2160, step: 1, half: true },
     { key: 'pageFps', label: 'Frame rate', type: 'range', min: 1, max: 60, step: 1, unit: 'fps' },
     { key: 'css', label: 'Custom CSS', type: 'textarea' },
+    { key: 'refreshOnActivate', label: 'Reload the page when its scene goes on air', type: 'toggle' },
     {
       key: 'muted',
       label: 'Mute the page',
@@ -327,61 +365,7 @@ export const SOURCE_FIELDS: Record<SourceKind, SourceField[]> = {
         { value: 'raid', label: 'Raids' },
         { value: 'donation', label: 'Tips' }
       ]
-    },
-    {
-      key: 'template',
-      label: 'Text',
-      type: 'textarea',
-      hint: 'Use {name}, {detail}, {amount}, {message} and {platform}. A line with nothing to say is left out.'
-    },
-    { key: 'duration', label: 'Time on screen', type: 'range', min: 2, max: 30, step: 1, unit: 's' },
-    { key: 'enter', label: 'Appears with', type: 'select', options: ANIMATIONS, half: true },
-    { key: 'exit', label: 'Leaves with', type: 'select', options: ANIMATIONS, half: true },
-    animationMs,
-    {
-      key: 'path',
-      label: 'Image or video',
-      type: 'file',
-      of: 'visual',
-      hint: 'Shown with every alert. A video plays from its start each time; one with transparency (WebM) keeps it.'
-    },
-    {
-      key: 'imagePlace',
-      label: 'Place it',
-      type: 'select',
-      options: [
-        { value: 'above', label: 'Above the text' },
-        { value: 'behind', label: 'Behind the text' }
-      ],
-      showIf: (s) => !!s.path
-    },
-    { key: 'soundPath', label: 'Sound', type: 'file', of: 'sound' },
-    {
-      key: 'volume',
-      label: 'Sound volume',
-      type: 'range',
-      min: 0,
-      max: 1,
-      step: 0.01,
-      scale: 100,
-      unit: '%',
-      half: true,
-      showIf: (s) => !!s.soundPath || !!s.path
-    },
-    {
-      key: 'monitor',
-      label: 'Heard by',
-      type: 'select',
-      half: true,
-      options: [
-        { value: 'off', label: 'The stream' },
-        { value: 'both', label: 'The stream and you' },
-        { value: 'monitor', label: 'Only you' }
-      ],
-      showIf: (s) => !!s.soundPath || !!s.path
-    },
-    { key: 'accentColor', label: 'Name colour', type: 'color', half: true },
-    ...textStyle.filter((f) => f.key !== 'align')
+    }
   ],
 
   viewers: [{ key: 'prefix', label: 'Text before the number', type: 'text' }, ...textStyle],
@@ -407,6 +391,126 @@ export const SOURCE_FIELDS: Record<SourceKind, SourceField[]> = {
   ]
 }
 
+const ms = (key: keyof SceneSource, label: string, max: number, hint?: string): SourceField => ({
+  key,
+  label,
+  type: 'range',
+  min: 0,
+  max,
+  step: 50,
+  scale: 0.001,
+  unit: 's',
+  half: true,
+  hint
+})
+
+/**
+ * An alert box's settings, as the alert studio lays them out. Every one of
+ * them can be set for the box, and again for any event that should differ.
+ */
+export const ALERT_SECTIONS: { id: string; label: string; fields: SourceField[] }[] = [
+  {
+    id: 'message',
+    label: 'Message',
+    fields: [
+      { key: 'template', label: 'What it says', type: 'textarea' },
+      { key: 'color', label: 'Text', type: 'color', half: true },
+      { key: 'accentColor', label: '{name}', type: 'color', half: true },
+      { key: 'amountColor', label: '{amount}', type: 'color', half: true },
+      { key: 'messageColor', label: '{message}', type: 'color', half: true },
+      { key: 'textEffect', label: 'Filled-in words', type: 'select', options: TEXT_EFFECTS, half: true },
+      { key: 'fontFamily', label: 'Font', type: 'font', half: true },
+      { key: 'bold', label: 'Bold', type: 'toggle', half: true },
+      { key: 'italic', label: 'Italic', type: 'toggle', half: true },
+      { key: 'uppercase', label: 'Uppercase', type: 'toggle', half: true },
+      { key: 'background', label: 'Background', type: 'toggle', half: true },
+      { key: 'outline', label: 'Outline', type: 'range', min: 0, max: 20, step: 1, unit: '%', half: true },
+      { key: 'outlineColor', label: 'Outline colour', type: 'color', half: true, showIf: (s) => (s.outline ?? 0) > 0 },
+      {
+        key: 'backgroundColor',
+        label: 'Background colour',
+        type: 'color',
+        half: true,
+        showIf: (s) => !!s.background
+      },
+      {
+        key: 'backgroundOpacity',
+        label: 'Background opacity',
+        type: 'range',
+        min: 0,
+        max: 1,
+        step: 0.01,
+        scale: 100,
+        unit: '%',
+        half: true,
+        showIf: (s) => !!s.background
+      }
+    ]
+  },
+  {
+    id: 'timing',
+    label: 'Timing and motion',
+    fields: [
+      ms('waitMs', 'Wait before showing', 10000),
+      { key: 'duration', label: 'Time on screen', type: 'range', min: 1, max: 30, step: 0.5, unit: 's', half: true },
+      { key: 'enter', label: 'Arrives with', type: 'select', options: ANIMATIONS, half: true },
+      { ...ms('animMs', 'Arriving takes', 3000), showIf: (s) => (s.enter ?? 'none') !== 'none' },
+      { key: 'exit', label: 'Leaves with', type: 'select', options: ANIMATIONS, half: true },
+      { ...ms('exitMs', 'Leaving takes', 3000), showIf: (s) => (s.exit ?? 'none') !== 'none' },
+      ms('textDelayMs', 'Words arrive after', 10000),
+      { key: 'textEnter', label: 'Words arrive with', type: 'select', options: ANIMATIONS, half: true }
+    ]
+  },
+  {
+    id: 'media',
+    label: 'Picture and sound',
+    fields: [
+      {
+        key: 'path',
+        label: 'Image or video',
+        type: 'file',
+        of: 'visual',
+        hint: 'A video plays from its start each time; one with transparency (WebM) keeps it.'
+      },
+      {
+        key: 'imagePlace',
+        label: 'Place it',
+        type: 'select',
+        options: [
+          { value: 'above', label: 'Above the text' },
+          { value: 'behind', label: 'Behind the text' }
+        ],
+        showIf: (s) => !!s.path
+      },
+      { key: 'soundPath', label: 'Sound', type: 'file', of: 'sound' },
+      {
+        key: 'volume',
+        label: 'Sound volume',
+        type: 'range',
+        min: 0,
+        max: 1,
+        step: 0.01,
+        scale: 100,
+        unit: '%',
+        half: true,
+        showIf: (s) => !!s.soundPath || !!s.path
+      },
+      {
+        key: 'monitor',
+        label: 'Heard by',
+        type: 'select',
+        half: true,
+        options: [
+          { value: 'off', label: 'The stream' },
+          { value: 'both', label: 'The stream and you' },
+          { value: 'monitor', label: 'Only you' }
+        ],
+        showIf: (s) => !!s.soundPath || !!s.path
+      }
+    ]
+  }
+]
+
 /** What the dialog says under a kind's settings, where it needs saying. */
 export const SOURCE_NOTES: Partial<Record<SourceKind, string>> = {
   game: 'Hydracast captures the game window rather than hooking into the game, so there is nothing for anti-cheat to object to. A game in exclusive fullscreen may capture black - run it borderless, or use Display capture.',
@@ -419,7 +523,7 @@ export const SOURCE_NOTES: Partial<Record<SourceKind, string>> = {
   browser:
     'Paste a widget URL from Streamlabs, StreamElements or any overlay service here to use their alerts and overlays.',
   alert:
-    'Announces events Hydracast reads from Twitch, YouTube and Kick itself - no Streamlabs account needed. For a different look per event, add one alert box for each and tick only that event.',
+    'Announces events Hydracast reads from Twitch, YouTube and Kick itself - no Streamlabs account needed. Once it is added, the alert studio opens: what each alert says, its colours, picture, sound and timing, for all events or one at a time.',
   scene: 'Shows another scene inside this one, such as a camera layout reused across scenes.'
 }
 

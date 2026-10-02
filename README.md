@@ -87,22 +87,22 @@ with the settings below.
 | | Display capture | Which monitor |
 | | Window capture | Which window - followed as it moves, resizes or reopens |
 | | Video capture device | Device, resolution, frame rate, flip |
-| **Media** | Media file | File, loop, restart when shown, speed, volume, mute, flip |
+| **Media** | Media file | File, loop, restart when shown, show nothing when it ends, speed, volume, mute, flip |
 | | Image | File, flip |
-| | Image slide show | Images, time per slide, fade or cut, transition speed, loop, randomise |
-| **Text & drawings** | Text | Text or a file to read it from, font, bold, italic, alignment, uppercase, colour, gradient, outline, background |
+| | Image slide show | Images, time per slide, fade or cut, transition speed, loop, randomise, hide after the last slide |
+| **Text & drawings** | Text | Text or a file to read it from (optionally only its last lines), font, bold, italic, alignment, vertical alignment, uppercase, colour, gradient, outline, background |
 | | Color block | Colour |
-| **Widgets** | Alert box | Which events, time on screen, text style |
+| **Widgets** | Alert box | Opens the alert studio - see below |
 | | Chat box | Text size, hide-after, platform names, text style |
 | | Event list | The same, for follows, subs, gifts, cheers and raids |
 | | Viewer count | Prefix, text style |
 | | Stream label | Uptime, clock, or latest follower / subscriber / gifter / cheer / tip / raid |
-| **Advanced** | Browser source | URL, width, height, frame rate, custom CSS, mute |
+| **Advanced** | Browser source | URL, width, height, frame rate, custom CSS, reload when its scene goes on air, mute |
 | | Scene | Another scene, nested |
 | | Folder | Groups sources in the list |
 
 **Essentials** at the top of the list repeats the ones most streams start with. Every source also
-has an opacity, and a source that already exists in another scene can be reused from the *Source*
+has an opacity, a transform, a blending mode and filters (see below), and a source that already exists in another scene can be reused from the *Source*
 menu when adding one of the same kind.
 
 The widgets are drawn by Hydracast from the chat, activity and viewer data it already reads from
@@ -113,10 +113,47 @@ Game capture follows whichever window covers a whole monitor. *Auto* keeps hold 
 has found it, so tabbing out to read chat does not blank the stream; *Capture any fullscreen
 application* lets go as soon as the game stops being fullscreen.
 
-Arrange sources directly on the preview: drag to move, drag a corner to resize, arrow keys to
-nudge (Shift for 10 px), Delete to remove, double-click for properties. A dragged source snaps to
-the canvas edges and centre lines; hold Ctrl to place it freely. The selection outline is never
-part of the stream.
+Arrange sources directly on the preview: drag to move, drag a corner to resize or an edge to
+stretch one side, drag the round handle above the box to rotate (Shift for steps of 15 degrees),
+arrow keys to nudge (Shift for 10 px), Delete to remove, double-click for properties. A dragged
+source snaps to the canvas edges and centre lines; hold Ctrl to place it freely. **Hold Alt or
+Ctrl and drag a handle to crop**: the picture stays where it is and the edge closes in over it,
+the outline turning green while it does. The selection outline is never part of the stream.
+
+**Right-click** a source, on the preview or in the list, for everything else:
+
+| Menu | What it does |
+| --- | --- |
+| **Transform** | Edit transform (Ctrl+E), reset (Ctrl+R), fit to screen (Ctrl+F), stretch to screen (Ctrl+S), centre (Ctrl+D), centre on one axis, flip, rotate by quarter turns |
+| **Order** | To the front, forward, backward, to the back |
+| Group / ungroup | Into a new folder, or out of the one it is in |
+| Copy, Paste, Duplicate | Ctrl+C / Ctrl+V; a copy can be pasted into another scene, and a folder is copied with what is in it |
+| Rename, Remove | F2 and Delete |
+| **Filters** | The filters dialog, plus copying one source's filters to another |
+| **Blending mode** | Normal, add, screen, multiply, overlay, lighten, darken, difference |
+| Hide, Lock, Properties | As the buttons in the list |
+| Undo, Redo | Ctrl+Z / Ctrl+Y, a hundred steps back. In Studio mode it undoes the draft and never what is on air |
+
+Right-clicking a scene offers rename, duplicate, move up or down, export as a pack and remove;
+right-clicking empty space offers add, paste and undo.
+
+**Edit transform** sets position, size, rotation, crop on each side, flip, blending mode and
+opacity by number, and *Stretch to fill the box*, which lets a picture take the box's shape
+instead of keeping its own. It opens to one side so the preview stays in view, and applies as you
+type.
+
+**Filters** are applied to a source in order, top to bottom:
+
+| Filter | Settings |
+| --- | --- |
+| Colour correction | Brightness, contrast, saturation, hue shift |
+| Chroma key | Key colour, similarity, smoothness, spill reduction - for a green or blue screen |
+| Shape mask | Rounded corners or a circle, the usual webcam frame |
+| Drop shadow | Colour, softness, offset; under a shape mask it follows the mask |
+| Blur | Radius |
+| Scroll | Speed across and down, wrapping at the source's own edges, for tickers |
+
+A source with filters shows an **fx** tag in the list; click it to open them.
 
 **Transitions.** The **Transition** picker beside the Live / Studio switch sets how one scene
 gives way to the next on air: cut, fade, slide, zoom, or a **stinger** - a video (WebM keeps its
@@ -126,11 +163,24 @@ transparency) played over the change, with the scene underneath swapped at the *
 properties - fade, slide, zoom or pop. They play when the source is shown or hidden, and when its
 scene goes on air.
 
-**Alert boxes** are built from their settings rather than fixed: the text is a template
-(`{name}`, `{detail}`, `{amount}`, `{message}`, `{platform}`; a line with nothing to say is left
-out), each alert arrives and leaves with an animation of its own, the name has its own colour, and
-an image or video and a sound can be attached. **Test alert** in the properties plays one. For a
-different look per event, add one alert box per event and tick only that event in each.
+**Alert boxes** open in the **alert studio** (double-click one, or add one). On the left are the
+events it announces - follow, subscription, gifted subs, cheer, raid, tip - each with a tick;
+on the right a live preview, a **Test** button and its settings:
+
+- **Message** - a template, one line of the alert per line, with `{name}`, `{amount}`,
+  `{detail}`, `{message}` and `{platform}` filled in from the event (click a chip to insert one; a
+  line with nothing to say is left out). The typed text, the name, the amount and the sender's
+  message each have their own colour, and the filled-in words can wave, bounce, pulse or shake.
+  Font, bold, italic, uppercase, outline and background are here too.
+- **Timing and motion** - how long it waits before showing, how it arrives and how long that
+  takes, its time on screen, how it leaves and how long that takes, and how long after the picture
+  the words arrive and with which animation. A strip under the preview draws that timeline.
+- **Picture and sound** - an image or video (WebM keeps its transparency) above or behind the
+  text, a sound, its volume, and whether you hear it too.
+
+*All events* holds the shared settings. Choose an event and change anything, and that change
+applies to that event alone - it is marked as its own, and **Use the shared settings** drops it
+again. So one box can give a raid a different message, colour, sound and timing from a follow.
 
 **Packs.** The two arrows at the top of **Scenes** export and install packs: a `.hydrapack` file
 holding chosen scenes, everything in them, the images, videos and sounds they use, and optionally

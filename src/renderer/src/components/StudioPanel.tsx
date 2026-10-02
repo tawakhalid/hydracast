@@ -14,12 +14,10 @@ import type {
 import {
   activeScene,
   addScene,
-  addSource,
   commitEdit,
   dropSource,
+  duplicateScene,
   editedStudio,
-  fitToCanvas,
-  hugsItsContent,
   isDraftDirty,
   isVisual,
   leaveStudioMode,
@@ -27,19 +25,22 @@ import {
   MAX_DELAY_MS,
   MAX_TRANSITION_MS,
   TRANSITIONS,
+  moveScene,
   moveSource,
   newAudioChannel,
   patchSource,
   patchSourceEverywhere,
   pushDraft,
   removeScene,
-  removeSource,
   renameScene,
   reorderSource,
-  resetDraft,
-  SOURCE_DEFAULTS
+  resetDraft
 } from '@shared/studio'
 import { compositor } from '../studio/compositor'
+import type { EditHistory, SourceActions, SourceTool } from '../studio/sourceMenu'
+import { groupIntoFolder, remove, sourceMenu, transform } from '../studio/sourceMenu'
+import ContextMenu from './ContextMenu'
+import type { MenuState } from './ContextMenu'
 import {
   ArrowDownIcon,
   ArrowUpIcon,
@@ -85,6 +86,12 @@ interface Props {
   onChange: (next: StudioConfig, immediate?: boolean) => void
   onAdd: () => void
   onEdit: (id: string) => void
+  /** Opens a source in its properties, transform or filters dialog. */
+  onTool: (tool: SourceTool, id: string) => void
+  /** The source being renamed in the list, wherever the rename was asked for. */
+  renamingSource: string | null
+  onRenameSource: (id: string | null) => void
+  history: EditHistory
   /** Turns the built-in studio on, from the notice shown while it is off. */
   onEnable: () => void
   /** Opens the dialog that exports scenes as a pack, or installs one. */
@@ -423,6 +430,43 @@ function ChannelSettings({
   )
 }
 
+/** The name of a row, being typed over. Enter or clicking away keeps it; Escape does not. */
+function RenameInput({
+  initial,
+  onCommit,
+  onCancel
+}: {
+  initial: string
+  onCommit: (name: string) => void
+  onCancel: () => void
+}) {
+  const [value, setValue] = useState(initial)
+  // Escape unmounts the input, which blurs it; that blur must not then commit.
+  const cancelled = useRef(false)
+  return (
+    <input
+      className="input sm"
+      autoFocus
+      value={value}
+      onFocus={(e) => e.target.select()}
+      onChange={(e) => setValue(e.target.value)}
+      onBlur={() => {
+        if (!cancelled.current) onCommit(value)
+      }}
+      onKeyDown={(e) => {
+        e.stopPropagation()
+        if (e.key === 'Enter') e.currentTarget.blur()
+        if (e.key === 'Escape') {
+          cancelled.current = true
+          onCancel()
+        }
+      }}
+      onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+    />
+  )
+}
+
 /**
  * Scenes, the sources of the selected scene, and the audio mixer - the three
  * docks along the bottom of a streaming app, side by side in one panel - under
@@ -435,6 +479,10 @@ export default function StudioPanel({
   onChange,
   onAdd,
   onEdit,
+  onTool,
+  renamingSource,
+  onRenameSource,
+  history,
   onEnable,
   onPack
 }: Props) {
@@ -448,6 +496,7 @@ export default function StudioPanel({
   const [outputs, setOutputs] = useState<AudioDevice[] | null>(null)
   const [dragging, setDragging] = useState<string | null>(null)
   const [drop, setDrop] = useState<{ id: string; place: DropPlace } | null>(null)
+  const [menu, setMenu] = useState<MenuState | null>(null)
 
   const channels = studio.audio.channels
   const enabled = studio.enabled
@@ -520,42 +569,65 @@ export default function StudioPanel({
     setRenaming(null)
   }
 
-  const fitSelected = (): void => {
-    if (!selected || !isVisual(selected.kind)) return
-    const natural = compositor.naturalSize(selected)
-    // Something with no shape of its own simply fills the canvas.
-    if (!hugsItsContent(selected)) {
-      patch(selected, { x: 0, y: 0, width: view.width, height: view.height })
-      return
-    }
-    const aspect = natural
-      ? natural.width / natural.height
-      : selected.width / Math.max(1, selected.height)
-    patch(selected, fitToCanvas(aspect, view.width, view.height))
+  const actions: SourceActions = {
+    view,
+    edit,
+    select: onSelect,
+    open: onTool,
+    rename: (id) => onRenameSource(id),
+    add: onAdd,
+    history
   }
 
-  const addFolder = (): void => {
-    const id = crypto.randomUUID()
-    let next = addSource(view, scene.id, {
-      ...SOURCE_DEFAULTS.folder,
-      id,
-      kind: 'folder',
-      name: 'Folder',
-      visible: true,
-      locked: false,
-      opacity: 1,
-      x: 0,
-      y: 0,
-      width: 16,
-      height: 16
-    })
-    // A folder made with a source selected starts out holding it.
-    if (selected && selected.kind !== 'folder') {
-      next = moveSource(next, scene.id, id, selected.id, null)
-      next = dropSource(next, scene.id, selected.id, id, 'into')
-    }
-    edit(next)
-    onSelect(id)
+  const renameSource = (source: SceneSource, name: string): void => {
+    const next = name.trim().slice(0, 80)
+    if (next && next !== source.name) patch(source, { name: next })
+    onRenameSource(null)
+  }
+
+  const switchScene = (id: string): void => {
+    if (id === scene.id) return
+    edit({ ...view, activeSceneId: id })
+    onSelect(null)
+  }
+
+  const sceneMenu = (id: string): MenuState['items'] => {
+    const at = view.scenes.findIndex((s) => s.id === id)
+    const target = view.scenes[at]
+    return [
+      {
+        label: 'Rename',
+        onClick: () => {
+          setRenaming(id)
+          setRenameValue(target.name)
+        }
+      },
+      {
+        label: 'Duplicate',
+        onClick: () => {
+          edit(duplicateScene(view, id, () => crypto.randomUUID()))
+          onSelect(null)
+        }
+      },
+      'separator',
+      { label: 'Move up', disabled: at === 0, onClick: () => edit(moveScene(view, id, -1)) },
+      {
+        label: 'Move down',
+        disabled: at === view.scenes.length - 1,
+        onClick: () => edit(moveScene(view, id, 1))
+      },
+      'separator',
+      { label: 'Export as a pack...', onClick: () => onPack('export') },
+      {
+        label: 'Remove',
+        danger: true,
+        disabled: view.scenes.length <= 1,
+        onClick: () => {
+          edit(removeScene(view, id))
+          onSelect(null)
+        }
+      }
+    ]
   }
 
   /* ---------------- studio mode ---------------- */
@@ -625,6 +697,7 @@ export default function StudioPanel({
 
   return (
     <div className="studio-body">
+      {menu && <ContextMenu menu={menu} onClose={() => setMenu(null)} />}
       {/* ---------------- live / studio ---------------- */}
       <div className={`studio-mode ${studioMode ? 'drafting' : ''}`}>
         <div className="seg">
@@ -805,16 +878,16 @@ export default function StudioPanel({
               <div
                 key={s.id}
                 className={`studio-row ${s.id === scene.id ? 'active' : ''}`}
-                onClick={() => {
-                  if (s.id === scene.id) return
-                  edit({ ...view, activeSceneId: s.id })
-                  onSelect(null)
+                onClick={() => switchScene(s.id)}
+                onContextMenu={(e) => {
+                  e.preventDefault()
+                  setMenu({ x: e.clientX, y: e.clientY, items: sceneMenu(s.id) })
                 }}
                 onDoubleClick={() => {
                   setRenaming(s.id)
                   setRenameValue(s.name)
                 }}
-                title="Click to switch - double-click to rename"
+                title="Click to switch - double-click to rename - right-click for more"
               >
                 {renaming === s.id ? (
                   <input
@@ -857,7 +930,7 @@ export default function StudioPanel({
                   ? `New folder holding ${selected.name}`
                   : 'New folder'
               }
-              onClick={addFolder}
+              onClick={() => groupIntoFolder(actions, selected)}
             >
               <FolderIcon size={13} />
             </button>
@@ -881,7 +954,7 @@ export default function StudioPanel({
               className="btn icon sm ghost"
               title="Fit to the canvas"
               disabled={!selected || !isVisual(selected.kind)}
-              onClick={fitSelected}
+              onClick={() => selected && transform(actions, selected, 'fit')}
             >
               <FitIcon size={13} />
             </button>
@@ -901,11 +974,7 @@ export default function StudioPanel({
                   : 'Remove this source'
               }
               disabled={!selected}
-              onClick={() => {
-                if (!selected) return
-                edit(removeSource(view, scene.id, selected.id))
-                onSelect(null)
-              }}
+              onClick={() => selected && remove(actions, selected)}
             >
               <TrashIcon size={13} />
             </button>
@@ -917,6 +986,12 @@ export default function StudioPanel({
               e.preventDefault()
               // Past the last row: the very back of the scene.
               if (e.target === e.currentTarget) setDrop(null)
+            }}
+            onContextMenu={(e) => {
+              // On a row, the row's own menu has already opened.
+              if (e.target !== e.currentTarget) return
+              e.preventDefault()
+              setMenu({ x: e.clientX, y: e.clientY, items: sourceMenu(actions, null) })
             }}
             onDrop={(e) => {
               e.preventDefault()
@@ -935,13 +1010,23 @@ export default function StudioPanel({
               return (
                 <div
                   key={s.id}
-                  draggable
+                  draggable={renamingSource !== s.id}
+                  tabIndex={-1}
                   className={`studio-row ${s.id === selectedId ? 'active' : ''} ${
                     shown ? '' : 'hidden-source'
                   } ${folder ? 'nested' : ''} ${dragging === s.id ? 'dragging' : ''} ${over}`}
-                  title="Drag to change what is in front"
+                  title="Drag to change what is in front - right-click for more"
                   onClick={() => onSelect(s.id)}
-                  onDoubleClick={() => onEdit(s.id)}
+                  onDoubleClick={() => (isFolder ? onRenameSource(s.id) : onEdit(s.id))}
+                  onKeyDown={(e) => {
+                    if (e.key === 'F2') onRenameSource(s.id)
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    onSelect(s.id)
+                    setMenu({ x: e.clientX, y: e.clientY, items: sourceMenu(actions, s) })
+                  }}
                   onDragStart={(e) => {
                     e.dataTransfer.effectAllowed = 'move'
                     e.dataTransfer.setData('text/plain', s.id)
@@ -979,7 +1064,27 @@ export default function StudioPanel({
                   <span className="studio-row-icon">
                     <SourceKindIcon kind={s.kind} />
                   </span>
-                  <span className="studio-row-name">{s.name}</span>
+                  {renamingSource === s.id ? (
+                    <RenameInput
+                      initial={s.name}
+                      onCommit={(name) => renameSource(s, name)}
+                      onCancel={() => onRenameSource(null)}
+                    />
+                  ) : (
+                    <span className="studio-row-name">{s.name}</span>
+                  )}
+                  {!isFolder && (s.filters?.some((f) => f.enabled) ?? false) && (
+                    <span
+                      className="studio-flag quiet"
+                      title="This source has filters - click to edit them"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onTool('filters', s.id)
+                      }}
+                    >
+                      fx
+                    </span>
+                  )}
                   {isFolder && (
                     <span className="studio-count">
                       {rows.filter((r) => r.groupId === s.id).length}

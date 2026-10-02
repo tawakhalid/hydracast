@@ -46,6 +46,21 @@ export interface Pack extends PackMeta {
 
 const fileName = (file: string): string => file.split(/[\\/]/).pop() || 'file'
 
+/** An alert box's per-event settings with each file they name passed through `fn`. */
+function mapVariantFiles(
+  variants: NonNullable<SceneSource['variants']>,
+  fn: (file: string | undefined) => string
+): NonNullable<SceneSource['variants']> {
+  const out: NonNullable<SceneSource['variants']> = {}
+  for (const [kind, variant] of Object.entries(variants)) {
+    const next = { ...variant }
+    if (next.path !== undefined) next.path = fn(next.path)
+    if (next.soundPath !== undefined) next.soundPath = fn(next.soundPath)
+    out[kind as keyof typeof out] = next
+  }
+  return out
+}
+
 /**
  * Builds a pack from some of a studio's scenes. The result names its files by
  * id; `files` says where each is on disk, for whoever writes the pack out.
@@ -87,6 +102,7 @@ export function buildPack(
         if (out.path !== undefined) out.path = carry(out.path)
         if (out.soundPath !== undefined) out.soundPath = carry(out.soundPath)
         if (out.paths) out.paths = out.paths.map(carry).filter(Boolean)
+        if (out.variants) out.variants = mapVariantFiles(out.variants, carry)
         if (out.kind === 'scene' && !included.has(out.sceneId ?? '')) out.sceneId = ''
         return out
       })
@@ -196,6 +212,7 @@ export function installPack(
         if (out.path !== undefined) out.path = local(out.path)
         if (out.soundPath !== undefined) out.soundPath = local(out.soundPath)
         if (out.paths) out.paths = out.paths.map(local).filter(Boolean)
+        if (out.variants) out.variants = mapVariantFiles(out.variants, local)
         if (out.url !== undefined && !/^https?:\/\//i.test(out.url.trim())) out.url = ''
         if (out.groupId) out.groupId = sourceIds.get(out.groupId)
         if (out.groupId === undefined) delete out.groupId

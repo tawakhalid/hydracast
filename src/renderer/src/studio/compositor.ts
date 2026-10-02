@@ -1,5 +1,6 @@
 import type { ActivityEvent, ChatMessage, PlatformKind } from '@shared/types'
 import type {
+  AlertRun,
   AnimationFrame,
   AudioChannel,
   AudioDevice,
@@ -12,8 +13,14 @@ import type {
 } from '@shared/studio'
 import {
   activeScene,
+  ALERT_KINDS,
+  alertFor,
+  alertTiming,
   animationFrame,
+  canCrop,
   containRect,
+  contentRect,
+  croppedRect,
   formatAlert,
   editedStudio,
   matchCapture,
@@ -22,7 +29,9 @@ import {
   resourceKey,
   sourcesInUse
 } from '@shared/studio'
+import { cssFilter, filterOf, maskRadius, scrollOffset } from '@shared/filters'
 import { AUDIO_WORKLETS } from './worklets'
+import { Keyer } from './keyer'
 
 export type SourceStatus = 'ok' | 'loading' | 'missing' | 'error'
 
@@ -193,6 +202,17 @@ interface Transition {
   cleanup: () => void
 }
 
+/** A source's blending mode as the canvas names it. */
+const BLENDS: Record<string, GlobalCompositeOperation> = {
+  add: 'lighter',
+  screen: 'screen',
+  multiply: 'multiply',
+  overlay: 'overlay',
+  lighten: 'lighten',
+  darken: 'darken',
+  difference: 'difference'
+}
+
 const VIDEO_FILE = /\.(webm|mp4|m4v|mov|mkv|ogv)$/i
 
 const SLIDES: Record<string, [number, number]> = {
@@ -292,12 +312,16 @@ export class Compositor {
   private alertShownAt = 0
   /** The alert boxes that have already begun the alert on show - sound, video. */
   private alertStarted = new Set<string>()
+  /** The alert box the last test was asked of. */
+  private testBox: string | null = null
   private transition: Transition | null = null
   /** Whether each source was visible last frame and when that changed, per canvas. */
   private shown = new Map<string, { visible: boolean; at: number }>()
   /** The scene each canvas showed last, to notice one going on show. */
   private activeIds: (string | undefined)[] = []
   private viewIndex = 0
+  /** One per source with a chroma key, made the first time it is painted. */
+  private keyers = new Map<string, Keyer>()
   private seenEvents = new Set<string>()
   private readonly bornAt = Date.now()
 
@@ -317,6 +341,24 @@ export class Compositor {
   private browserFrames: (() => void) | null = null
   private listeners = new Set<() => void>()
   private version = 0
+
+  constructor() {
+    // A crash of the GPU process takes the canvases' contents with it. Chromium
+    // brings a 2D context back on its own; this records that it happened, since
+    // until it does the stream is black and nothing else says why.
+    for (const [name, canvas] of [
+      ['live', this.canvas],
+      ['draft', this.draftCanvas]
+    ] as const) {
+      canvas.addEventListener('contextlost', () => {
+        window.hydracast?.studioLog?.('warn', `The ${name} canvas lost its drawing context`)
+      })
+      canvas.addEventListener('contextrestored', () => {
+        window.hydracast?.studioLog?.('info', `The ${name} canvas has its drawing context back`)
+        this.draw()
+      })
+    }
+  }
 
   /* ----------------------------------------------------- subscriptions ---*/
 
@@ -360,9 +402,26 @@ export class Compositor {
     if (!this.fileTimer) this.fileTimer = setInterval(() => this.readTextFiles(), 1000)
 
     this.reconcile(config)
+    this.pruneKeyers(config)
     this.readTextFiles()
     this.syncChannels(config.audio.channels)
     this.draw()
+  }
+
+  /** Lets go of the keyer of any source that no longer has a chroma key. */
+  private pruneKeyers(config: StudioConfig): void {
+    if (!this.keyers.size) return
+    const keyed = new Set<string>()
+    for (const scene of [...config.scenes, ...(config.draft?.scenes ?? [])]) {
+      for (const source of scene.sources) {
+        if (filterOf(source.filters, 'chroma')) keyed.add(source.id)
+      }
+    }
+    for (const [id, keyer] of this.keyers) {
+      if (keyed.has(id)) continue
+      keyer.dispose()
+      this.keyers.delete(id)
+    }
   }
 
   /** Lets go of every capture and device; used when the studio is switched off. */
@@ -377,6 +436,8 @@ export class Compositor {
     this.endTransition()
     this.activeIds = []
     this.shown.clear()
+    for (const keyer of this.keyers.values()) keyer.dispose()
+    this.keyers.clear()
     for (const id of [...this.channels.keys()]) this.releaseChannel(id)
     this.notify()
   }
@@ -436,8 +497,16 @@ export class Compositor {
     return { status: resource.status, detail: resource.detail }
   }
 
-  /** The content's own size, or null when it has none or none yet. */
+  /** The size of what a source shows once its crop is taken off, or null when it has none yet. */
   naturalSize(source: SceneSource): { width: number; height: number } | null {
+    const full = this.fullSize(source)
+    if (!full || !canCrop(source.kind)) return full
+    const { width, height } = croppedRect(source, full.width, full.height)
+    return { width, height }
+  }
+
+  /** The content's own size before any crop, or null when it has none or none yet. */
+  fullSize(source: SceneSource): { width: number; height: number } | null {
     if (source.kind === 'text' && !source.fromFile) {
       const block = this.measure(this.textOf(source), source)
       return { width: block.width, height: block.height }
@@ -449,6 +518,11 @@ export class Compositor {
     const resource = key ? this.resources.get(key) : undefined
     if (!resource || resource.status !== 'ok' || !resource.width || !resource.height) return null
     return { width: resource.width, height: resource.height }
+  }
+
+  /** The canvas showing what is being edited: the draft in studio mode, else what is on air. */
+  get stageCanvas(): HTMLCanvasElement {
+    return this.config?.draft ? this.draftCanvas : this.canvas
   }
 
   /** Reloads the page behind a browser source. */
@@ -464,6 +538,13 @@ export class Compositor {
       for (const source of sourcesInUse(view, activeScene(view))) {
         const key = resourceKey(source)
         if (key && !wanted.has(key)) wanted.set(key, { source, onAir })
+        if (source.kind !== 'alert') continue
+        // An event with a picture of its own needs that picture open as well.
+        for (const kind of ALERT_KINDS) {
+          const variant = alertFor(source, kind)
+          const own = resourceKey(variant)
+          if (own && !wanted.has(own)) wanted.set(own, { source: variant, onAir })
+        }
       }
     }
     collect(config, true)
@@ -1008,6 +1089,10 @@ export class Compositor {
         break
       case 'text':
         text = source.fromFile ? (this.fileTexts.get(source.path ?? '') ?? '') : (source.text ?? '')
+        // A log another program appends to: only its tail is of interest.
+        if (source.fromFile && (source.chatLines ?? 0) > 0) {
+          text = text.replace(/\s+$/, '').split('\n').slice(-source.chatLines!).join('\n')
+        }
         break
       default:
         text = source.text ?? ''
@@ -1073,6 +1158,7 @@ export class Compositor {
     const block = this.measure(text, source)
     const fit = containRect(source, block.width, block.height)
     const align = source.align ?? 'left'
+    const valign = source.valign ?? 'middle'
     const rect: Box = {
       ...fit,
       x:
@@ -1080,7 +1166,13 @@ export class Compositor {
           ? source.x
           : align === 'right'
             ? source.x + source.width - fit.width
-            : fit.x
+            : fit.x,
+      y:
+        valign === 'top'
+          ? source.y
+          : valign === 'bottom'
+            ? source.y + source.height - fit.height
+            : fit.y
     }
     const k = rect.width / block.width
     const pad = (source.background ? EM * 0.18 : 0) * k
@@ -1269,7 +1361,13 @@ export class Compositor {
         }
       }
     }
-    while (this.alerts.length && !wanted.has(this.alerts[0].kind)) this.alerts.shift()
+    while (
+      this.alerts.length &&
+      this.alerts[0].platformId !== 'test' &&
+      !wanted.has(this.alerts[0].kind)
+    ) {
+      this.alerts.shift()
+    }
   }
 
   /**
@@ -1277,7 +1375,7 @@ export class Compositor {
    * arrives and leaves with the source's animations, says what its template
    * says, and brings its picture and its sound with it.
    */
-  private drawAlert(source: SceneSource, alpha: number): void {
+  private drawAlert(box: SceneSource, alpha: number): void {
     const event = this.alerts[0]
     if (!event) return
     const now = performance.now()
@@ -1285,19 +1383,24 @@ export class Compositor {
       this.alertShownAt = now
       this.alertStarted.clear()
     }
-    const duration = Math.max(2, source.duration ?? 6) * 1000
+    // The box as this kind of event has it: its own settings over the shared ones.
+    const source = alertFor(box, event.kind)
+    const timing = alertTiming(source)
     const elapsed = now - this.alertShownAt
-    if (elapsed > duration) {
+    if (elapsed > timing.total) {
       this.alerts.shift()
       this.alertShownAt = 0
       return
     }
-    if (!(source.alertKinds ?? []).includes(event.kind)) return
+    // A test plays on the box it was asked of, whatever that box announces.
+    const test = event.platformId === 'test'
+    if (test ? box.id !== this.testBox : !(box.alertKinds ?? []).includes(event.kind)) return
+    if (elapsed < timing.delay) return
 
     const key = resourceKey(source)
     const resource = key ? this.resources.get(key) : undefined
-    if (!this.alertStarted.has(source.id)) {
-      this.alertStarted.add(source.id)
+    if (!this.alertStarted.has(box.id)) {
+      this.alertStarted.add(box.id)
       void this.playAlertSound(source)
       if (resource?.media instanceof HTMLVideoElement) {
         resource.media.currentTime = 0
@@ -1305,16 +1408,16 @@ export class Compositor {
       }
     }
 
-    const ms = Math.min(Math.max(50, source.animMs ?? 350), duration / 2)
-    const left = duration - elapsed
+    const up = elapsed - timing.delay
+    const left = timing.total - elapsed
     const frame =
-      elapsed < ms
-        ? animationFrame(source.enter, elapsed / ms, source, false)
-        : left < ms
-          ? animationFrame(source.exit, 1 - left / ms, source, true)
+      up < timing.enter
+        ? animationFrame(source.enter, up / timing.enter, box, false)
+        : left < timing.exit
+          ? animationFrame(source.exit, 1 - left / timing.exit, box, true)
           : null
 
-    const { text, accent } = formatAlert(source.template, {
+    const { lines } = formatAlert(source.template, {
       ...event,
       platform: PLATFORM_NAMES[event.platformKind]
     })
@@ -1323,24 +1426,118 @@ export class Compositor {
         ? resource
         : null
 
-    this.withFrame(source, frame, alpha, (opacity) => {
-      let box: Box = source
+    this.withFrame(box, frame, alpha, (opacity) => {
+      let area: Box = box
       if (visual) {
         const above = source.imagePlace !== 'behind'
-        const area = above ? { ...box, height: box.height * 0.58 } : box
+        const picture = above ? { ...area, height: area.height * 0.58 } : area
         this.ctx.globalAlpha = opacity
-        this.blit(visual.media!, containRect(area, visual.width, visual.height), {})
+        this.blit(visual.media!, containRect(picture, visual.width, visual.height))
         if (above) {
-          box = { x: box.x, y: box.y + box.height * 0.6, width: box.width, height: box.height * 0.4 }
+          area = { x: area.x, y: area.y + area.height * 0.6, width: area.width, height: area.height * 0.4 }
         }
       }
-      this.drawText(
-        { ...source, ...box, align: 'center' },
-        source.uppercase ? text.toUpperCase() : text,
-        opacity,
-        { lines: accent, color: source.accentColor || source.color || '#ffffff' }
-      )
+      // The words may arrive after the picture, and in their own way.
+      const since = elapsed - timing.textAt
+      if (since < 0) return
+      const ms = Math.max(50, timing.enter || 350)
+      const arriving =
+        since < ms && source.textEnter && source.textEnter !== 'none'
+          ? animationFrame(source.textEnter, since / ms, area, false)
+          : null
+      this.withFrame(area, arriving, opacity, (o) => this.drawRuns(source, area, lines, o, elapsed / 1000))
     })
+  }
+
+  /**
+   * Paints an alert's words, scaled to fit a box and centred in it. Each value
+   * filled into the template takes its own colour, and moves if the alert asks
+   * its filled-in words to.
+   */
+  private drawRuns(
+    source: SceneSource,
+    box: Box,
+    lines: AlertRun[][],
+    alpha: number,
+    clock: number
+  ): void {
+    if (!lines.length) return
+    const ctx = this.ctx
+    const text = (run: AlertRun): string => (source.uppercase ? run.text.toUpperCase() : run.text)
+    ctx.save()
+    ctx.font = this.fontOf(source, EM)
+    const widths = lines.map((line) => line.reduce((sum, run) => sum + ctx.measureText(text(run)).width, 0))
+    const pad = source.background ? EM * 0.18 : 0
+    const outline = ((source.outline ?? 0) / 100) * EM
+    const block = {
+      width: Math.max(1, ...widths) + pad * 2 + outline,
+      height: lines.length * LINE + pad + outline
+    }
+    const rect = containRect(box, block.width, block.height)
+    const k = rect.width / block.width
+
+    if (source.background) {
+      ctx.globalAlpha = alpha * (source.backgroundOpacity ?? 0.6)
+      ctx.fillStyle = source.backgroundColor || '#000000'
+      ctx.fillRect(rect.x, rect.y, rect.width, rect.height)
+    }
+    ctx.globalAlpha = alpha
+    ctx.font = this.fontOf(source, EM * k)
+    ctx.textBaseline = 'top'
+    ctx.lineJoin = 'round'
+
+    const plain = source.color || '#ffffff'
+    const colors: Record<string, string> = {
+      name: source.accentColor || plain,
+      amount: source.amountColor || source.accentColor || plain,
+      message: source.messageColor || plain
+    }
+    const effect = source.textEffect ?? 'none'
+    const em = EM * k
+    const put = (value: string, x: number, y: number, color: string): void => {
+      if (outline > 0) {
+        ctx.strokeStyle = source.outlineColor || '#000000'
+        ctx.lineWidth = outline * k
+        ctx.strokeText(value, x, y)
+      }
+      ctx.fillStyle = color
+      ctx.fillText(value, x, y)
+    }
+
+    let letter = 0
+    lines.forEach((line, i) => {
+      let x = rect.x + (rect.width - widths[i] * k) / 2
+      const y = rect.y + (pad / 2 + outline / 2 + i * LINE + (LINE - EM) / 2) * k
+      for (const run of line) {
+        const value = text(run)
+        const width = ctx.measureText(value).width
+        const color = (run.token && colors[run.token]) || plain
+        if (!run.token || effect === 'none') {
+          put(value, x, y, color)
+        } else if (effect === 'wave') {
+          // Letter by letter, each a little behind the one before it.
+          let at = x
+          for (const char of value) {
+            put(char, at, y + Math.sin(clock * 6 - letter * 0.55) * em * 0.09, color)
+            at += ctx.measureText(char).width
+            letter++
+          }
+        } else if (effect === 'bounce') {
+          put(value, x, y - Math.abs(Math.sin(clock * 5)) * em * 0.16, color)
+        } else if (effect === 'shake') {
+          put(value, x + Math.sin(clock * 47) * em * 0.025, y + Math.cos(clock * 39) * em * 0.025, color)
+        } else {
+          const scale = 1 + 0.07 * Math.sin(clock * 6)
+          ctx.save()
+          ctx.translate(x + width / 2, y + em / 2)
+          ctx.scale(scale, scale)
+          put(value, -width / 2, -em / 2, color)
+          ctx.restore()
+        }
+        x += width
+      }
+    })
+    ctx.restore()
   }
 
   /** True when a source is in the scene that is on air, not only in the draft. */
@@ -1387,8 +1584,13 @@ export class Compositor {
    * Shows an alert box what it looks like, without waiting for someone to
    * follow. It joins the queue behind whatever is on show.
    */
-  testAlert(source: SceneSource): void {
-    const kind = (source.alertKinds?.[0] ?? 'follow') as ActivityEvent['kind']
+  testAlert(source: SceneSource, as?: string): void {
+    const kind = (as ?? source.alertKinds?.[0] ?? 'follow') as ActivityEvent['kind']
+    // A test replaces the test before it, so trying a setting does not queue up.
+    const head = this.alerts[0]
+    this.alerts = this.alerts.filter((event) => event.platformId !== 'test')
+    if (head && head.platformId === 'test') this.alertShownAt = 0
+    this.testBox = source.id
     const samples: Partial<Record<string, Partial<ActivityEvent>>> = {
       follow: { detail: 'just followed' },
       subscription: { detail: 'subscribed', amountLabel: 'Tier 1', message: 'Love the stream!' },
@@ -1454,6 +1656,7 @@ export class Compositor {
       const at = now + (stinger ? this.transition!.settings.cutMs : 0)
       for (const source of sourcesInUse(view, scene)) {
         this.shown.set(`${i}:${source.id}`, { visible: source.visible, at })
+        if (i === 0 && source.kind === 'browser' && source.refreshOnActivate) this.refresh(source)
       }
     })
     if (!config.draft) this.activeIds.length = 1
@@ -1644,9 +1847,102 @@ export class Compositor {
       // A hidden source is painted only for as long as it takes to leave.
       if ((!source.visible && !frame) || source.opacity <= 0) continue
       this.withFrame(source, frame, alpha * source.opacity, (opacity) =>
-        this.paintSource(config, scene, source, opacity, trail)
+        this.paintTransformed(config, scene, source, opacity, trail)
       )
     }
+  }
+
+  /**
+   * Paints a source through its transform, blending mode and filters. A source
+   * with none of them - most of them - is painted straight through.
+   */
+  private paintTransformed(
+    config: StudioConfig,
+    scene: Scene,
+    source: SceneSource,
+    opacity: number,
+    trail: string[]
+  ): void {
+    const ctx = this.ctx
+    const filters = source.filters
+    const rotation = source.rotation ?? 0
+    const flipped = !!source.flipH || !!source.flipV
+    const blend = BLENDS[source.blend ?? 'normal']
+    const mask = filterOf(filters, 'mask')
+    const scroll = filterOf(filters, 'scroll')
+    // Under a mask a shadow is cast by the mask's shape, so it is drawn here
+    // rather than by the canvas filter, which the mask would cut off.
+    const css = cssFilter(filters, !!mask)
+    const shadow = mask ? filterOf(filters, 'shadow') : null
+    if (!rotation && !flipped && !blend && !mask && !scroll && !css) {
+      this.paintSource(config, scene, source, opacity, trail)
+      return
+    }
+
+    ctx.save()
+    if (rotation || flipped) {
+      const cx = source.x + source.width / 2
+      const cy = source.y + source.height / 2
+      ctx.translate(cx, cy)
+      if (rotation) ctx.rotate((rotation * Math.PI) / 180)
+      if (flipped) ctx.scale(source.flipH ? -1 : 1, source.flipV ? -1 : 1)
+      ctx.translate(-cx, -cy)
+    }
+    if (blend) ctx.globalCompositeOperation = blend
+
+    const outline = (): void => {
+      ctx.beginPath()
+      if (mask?.shape === 'ellipse') {
+        ctx.ellipse(
+          source.x + source.width / 2,
+          source.y + source.height / 2,
+          source.width / 2,
+          source.height / 2,
+          0,
+          0,
+          Math.PI * 2
+        )
+      } else if (mask) {
+        ctx.roundRect(source.x, source.y, source.width, source.height, maskRadius(mask, source.width, source.height))
+      } else ctx.rect(source.x, source.y, source.width, source.height)
+    }
+
+    if (shadow) {
+      // Only the shadow is wanted, so the shape that casts it is drawn off the
+      // canvas and its shadow thrown back on. Shadow offsets are in canvas
+      // pixels whatever the transform, which is what makes this exact.
+      const away = ctx.canvas.width * 2
+      ctx.save()
+      ctx.setTransform(new DOMMatrix().translate(-away, 0).multiply(ctx.getTransform()))
+      ctx.globalAlpha = opacity
+      ctx.shadowColor = shadow.shadowColor ?? '#000000'
+      ctx.shadowBlur = (shadow.shadowBlur ?? 0) * 2
+      ctx.shadowOffsetX = away + (shadow.shadowX ?? 0)
+      ctx.shadowOffsetY = shadow.shadowY ?? 0
+      ctx.fillStyle = '#000'
+      outline()
+      ctx.fill()
+      ctx.restore()
+    }
+
+    if (mask || scroll) {
+      outline()
+      ctx.clip()
+    }
+    if (css) ctx.filter = css
+
+    if (scroll) {
+      const { dx, dy } = scrollOffset(scroll, performance.now() / 1000, source.width, source.height)
+      for (const ox of dx ? [dx, dx - source.width] : [0]) {
+        for (const oy of dy ? [dy, dy - source.height] : [0]) {
+          ctx.save()
+          ctx.translate(ox, oy)
+          this.paintSource(config, scene, source, opacity, trail)
+          ctx.restore()
+        }
+      }
+    } else this.paintSource(config, scene, source, opacity, trail)
+    ctx.restore()
   }
 
   private paintSource(
@@ -1680,7 +1976,7 @@ export class Compositor {
         const nested = config.scenes.find((s) => s.id === source.sceneId)
         // A scene that contains itself would paint forever.
         if (!nested || nested.id === scene.id || trail.includes(nested.id)) return
-        const rect = containRect(source, config.width, config.height)
+        const rect = contentRect(source, config.width, config.height)
         ctx.save()
         ctx.beginPath()
         ctx.rect(rect.x, rect.y, rect.width, rect.height)
@@ -1702,25 +1998,39 @@ export class Compositor {
       return
     }
     if (!resource.media || !resource.width || !resource.height) return
-    this.blit(resource.media, containRect(source, resource.width, resource.height), source)
+    if (
+      resource.media instanceof HTMLVideoElement &&
+      resource.media.ended &&
+      source.kind === 'media' &&
+      source.hideWhenDone
+    ) {
+      return
+    }
+
+    let media: CanvasImageSource = resource.media
+    let width = resource.width
+    let height = resource.height
+    const chroma = filterOf(source.filters, 'chroma')
+    if (chroma) {
+      let keyer = this.keyers.get(source.id)
+      if (!keyer) this.keyers.set(source.id, (keyer = new Keyer()))
+      const keyed = keyer.render(resource.media, width, height, chroma)
+      if (keyed) {
+        media = keyed
+        width = keyed.width
+        height = keyed.height
+      }
+    }
+    const part = croppedRect(source, width, height)
+    this.blit(media, contentRect(source, part.width, part.height), part)
   }
 
-  private blit(
-    media: CanvasImageSource,
-    rect: Box,
-    source: Pick<SceneSource, 'flipH' | 'flipV'>
-  ): void {
-    const ctx = this.ctx
+  /** Draws a picture, or the `part` of it a crop leaves, into a rectangle. */
+  private blit(media: CanvasImageSource, rect: Box, part?: Box): void {
     try {
-      if (!source.flipH && !source.flipV) {
-        ctx.drawImage(media, rect.x, rect.y, rect.width, rect.height)
-        return
-      }
-      ctx.save()
-      ctx.translate(rect.x + (source.flipH ? rect.width : 0), rect.y + (source.flipV ? rect.height : 0))
-      ctx.scale(source.flipH ? -1 : 1, source.flipV ? -1 : 1)
-      ctx.drawImage(media, 0, 0, rect.width, rect.height)
-      ctx.restore()
+      if (part) {
+        this.ctx.drawImage(media, part.x, part.y, part.width, part.height, rect.x, rect.y, rect.width, rect.height)
+      } else this.ctx.drawImage(media, rect.x, rect.y, rect.width, rect.height)
     } catch {
       /* a video between frames has nothing to draw this tick */
     }
@@ -1732,12 +2042,16 @@ export class Compositor {
     const hold = Math.max(200, source.slideMs ?? 5000)
     const elapsed = performance.now() - (resource.startedAt ?? 0)
     let step = Math.floor(elapsed / hold)
-    if (!(source.loop ?? true)) step = Math.min(step, order.length - 1)
+    if (!(source.loop ?? true)) {
+      if (source.hideWhenDone && step >= order.length) return
+      step = Math.min(step, order.length - 1)
+    }
     const into = elapsed - step * hold
     const current = slides[order[step % order.length]]
     const draw = (image: HTMLImageElement, a: number): void => {
       this.ctx.globalAlpha = a
-      this.blit(image, containRect(source, image.naturalWidth, image.naturalHeight), source)
+      const part = croppedRect(source, image.naturalWidth, image.naturalHeight)
+      this.blit(image, contentRect(source, part.width, part.height), part)
     }
 
     const fade = source.transition === 'cut' ? 0 : Math.min(hold, source.transitionMs ?? 700)

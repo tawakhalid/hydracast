@@ -126,6 +126,15 @@ void app.whenReady().then(async () => {
     beforeAlert: { lit: number; yellow: boolean }
     duringAlert: { lit: number; yellow: boolean }
     afterAlert: { lit: number; yellow: boolean }
+    rotated: { side: number[]; above: number[] }
+    grey: number[]
+    masked: { corner: number[]; centre: number[] }
+    cropped: number[]
+    flipped: number[]
+    keyed: { left: number[]; right: number[] }
+    waiting: { cyan: boolean; magenta: boolean; any: boolean }
+    shared: { cyan: boolean; magenta: boolean; any: boolean }
+    own: { cyan: boolean; magenta: boolean; any: boolean }
   }
   const probed = new Promise<Probe>((resolve) => ipcMain.once('probe-done', (_e, p) => resolve(p)))
   win.webContents.send('studio-probe')
@@ -166,6 +175,45 @@ void app.whenReady().then(async () => {
     `${(probe.duringAlert.lit * 100).toFixed(1)}% lit`
   )
   check('and leaves when its time is up', probe.afterAlert.lit === 0)
+
+  const sum = (rgb: number[]): number => rgb[0] + rgb[1] + rgb[2]
+  check(
+    'a rotated source is painted turned about its centre',
+    sum(probe.rotated.side) > 700 && sum(probe.rotated.above) < 30,
+    `${probe.rotated.side.join(',')} / ${probe.rotated.above.join(',')}`
+  )
+  check(
+    'a colour filter takes the colour out of a source',
+    Math.abs(probe.grey[0] - probe.grey[1]) < 12 && Math.abs(probe.grey[1] - probe.grey[2]) < 12 && sum(probe.grey) > 60,
+    probe.grey.join(',')
+  )
+  check(
+    'a shape mask cuts the corners off and leaves the middle',
+    sum(probe.masked.corner) < 30 && sum(probe.masked.centre) > 700,
+    `${probe.masked.corner.join(',')} / ${probe.masked.centre.join(',')}`
+  )
+  check(
+    'a cropped, stretched picture shows only what the crop leaves',
+    probe.cropped[0] > 200 && probe.cropped[1] < 60,
+    probe.cropped.join(',')
+  )
+  check('a flipped picture is mirrored', probe.flipped[0] > 200 && probe.flipped[1] < 60, probe.flipped.join(','))
+  check(
+    'a chroma key removes the key colour and shows what is behind',
+    probe.keyed.left[2] > 200 && probe.keyed.left[1] < 60,
+    probe.keyed.left.join(',')
+  )
+  check(
+    'and leaves the rest of the picture',
+    probe.keyed.right[0] > 150 && probe.keyed.right[2] < 80,
+    probe.keyed.right.join(',')
+  )
+  check('an alert shows nothing while it waits', !probe.waiting.any)
+  check('then shows the amount in its own colour', probe.shared.cyan && !probe.shared.magenta)
+  check(
+    'an event with a look of its own uses it, without the wait',
+    probe.own.magenta && !probe.own.cyan
+  )
 
   // The helper itself. What it finds depends on the machine, so this reports
   // rather than judges - except that a device it lists must open.

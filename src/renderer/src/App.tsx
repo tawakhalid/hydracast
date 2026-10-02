@@ -26,7 +26,7 @@ import {
   uniqueLayoutName,
   withPanel
 } from '@shared/types'
-import type { SceneSource, StudioConfig } from '@shared/studio'
+import type { Scene, SceneSource, StudioConfig } from '@shared/studio'
 import type { GameSuggestion } from '@shared/gamematch'
 import {
   activeScene,
@@ -70,6 +70,10 @@ import ReconnectBanner from './components/ReconnectBanner'
 import SettingsModal from './components/SettingsModal'
 import SourceModal from './components/SourceModal'
 import PackModal from './components/PackModal'
+import TransformModal from './components/TransformModal'
+import FiltersModal from './components/FiltersModal'
+import AlertModal from './components/AlertModal'
+import type { EditHistory, SourceTool } from './studio/sourceMenu'
 import AccountModal from './components/AccountModal'
 import type { AccountState } from '@shared/site'
 import { installPack } from '@shared/pack'
@@ -175,9 +179,24 @@ export default function App() {
   const sourceModalKey = useRef(0)
   /** The pack dialog: exporting, or installing a pack that has been opened. */
   const [packModal, setPackModal] = useState<{ opened: OpenedPack | null } | null>(null)
-  const openSourceModal = useCallback((target: string) => {
-    setSourceModal({ key: ++sourceModalKey.current, target })
-  }, [])
+  /** A source open in one of its other dialogs: transform, filters or the alert studio. */
+  const [sourceTool, setSourceTool] = useState<{ tool: 'transform' | 'filters' | 'alert'; id: string } | null>(
+    null
+  )
+  /** The source being renamed in the sources list. */
+  const [renamingSource, setRenamingSource] = useState<string | null>(null)
+  /**
+   * Scenes as they were before each recent edit, and after each one undone.
+   * `at` is when the last edit landed: a drag is dozens of edits, and they are
+   * one step to undo.
+   */
+  const history = useRef<{ past: Scene[][]; future: Scene[][]; at: number }>({
+    past: [],
+    future: [],
+    at: 0
+  })
+  const [historyVersion, setHistoryVersion] = useState(0)
+  const studioRef = useRef<StudioConfig | null>(null)
   /** A studio edit that has been applied on screen but not yet written out. */
   const studioSave = useRef<{ timer: number | null; pending: StudioConfig | null }>({
     timer: null,
@@ -222,7 +241,29 @@ export default function App() {
    * a fader produces dozens of edits a second; this turns them into one write.
    */
   const updateStudio = useCallback(
-    (next: StudioConfig, immediate = false) => {
+    (next: StudioConfig, immediate = false, remember = true) => {
+      const before = studioRef.current
+      // Only what the editor arranges is remembered: in studio mode that is
+      // the draft, so undoing never reaches past a push to what is on air.
+      if (remember && before && !!before.draft === !!next.draft) {
+        const was = editedStudio(before).scenes
+        if (was !== editedStudio(next).scenes) {
+          const h = history.current
+          const now = Date.now()
+          if (now - h.at > 600) {
+            h.past.push(was)
+            if (h.past.length > 100) h.past.shift()
+            setHistoryVersion((v) => v + 1)
+          }
+          h.future = []
+          h.at = now
+        }
+      } else if (remember && before && !!before.draft !== !!next.draft) {
+        // Entering or leaving studio mode changes what "the scenes" are.
+        history.current = { past: [], future: [], at: 0 }
+        setHistoryVersion((v) => v + 1)
+      }
+      studioRef.current = next
       setConfig((c) => (c ? { ...c, studio: next } : c))
       const save = studioSave.current
       save.pending = next
@@ -240,6 +281,89 @@ export default function App() {
 
   const studio = config?.studio
   studioMode.current = !!studio?.enabled
+  studioRef.current = studio ?? null
+
+  /** Steps the scenes back to before the last edit, or forward again. */
+  const travel = useCallback(
+    (back: boolean) => {
+      const current = studioRef.current
+      const h = history.current
+      const from = back ? h.past : h.future
+      const scenes = from.pop()
+      if (!current || !scenes) return
+      const view = editedStudio(current)
+      ;(back ? h.future : h.past).push(view.scenes)
+      h.at = 0
+      // The scene on show stays on show, unless the step removes it.
+      const activeSceneId = scenes.some((s) => s.id === view.activeSceneId)
+        ? view.activeSceneId
+        : scenes[0].id
+      updateStudio(commitEdit(current, { ...view, scenes, activeSceneId }), true, false)
+      setHistoryVersion((v) => v + 1)
+    },
+    [updateStudio]
+  )
+
+  const editHistory: EditHistory = useMemo(
+    () => ({
+      canUndo: history.current.past.length > 0,
+      canRedo: history.current.future.length > 0,
+      undo: () => travel(true),
+      redo: () => travel(false)
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [historyVersion, travel]
+  )
+
+  // Ctrl+Z and Ctrl+Y work wherever the studio is in view, but never steal
+  // the keys from a box that is being typed in.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (!e.ctrlKey || e.altKey || !studioMode.current) return
+      const target = e.target as HTMLElement | null
+      if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return
+      const key = e.key.toLowerCase()
+      if (key === 'z' && !e.shiftKey) travel(true)
+      else if (key === 'y' || (key === 'z' && e.shiftKey)) travel(false)
+      else return
+      e.preventDefault()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [travel])
+
+  const openSourceModal = useCallback((target: string) => {
+    const current = studioRef.current
+    const source =
+      target !== 'add' && current
+        ? activeScene(editedStudio(current)).sources.find((s) => s.id === target)
+        : undefined
+    // An alert box has a studio of its own in place of a list of settings.
+    if (source?.kind === 'alert') {
+      setSourceTool({ tool: 'alert', id: target })
+      return
+    }
+    setSourceModal({ key: ++sourceModalKey.current, target })
+  }, [])
+
+  const openSourceTool = useCallback(
+    (tool: SourceTool, id: string) => {
+      if (tool === 'properties') openSourceModal(id)
+      else setSourceTool({ tool, id })
+    },
+    [openSourceModal]
+  )
+
+  /** Changes a source of the scene being edited, wherever the change comes from. */
+  const patchEditedSource = useCallback(
+    (id: string, change: Partial<SceneSource>) => {
+      const current = studioRef.current
+      if (!current) return
+      const view = editedStudio(current)
+      updateStudio(commitEdit(current, patchSource(view, activeScene(view).id, id, change)))
+    },
+    [updateStudio]
+  )
 
   // The compositor follows the config rather than being driven by the panels,
   // so it keeps painting whichever of them happen to be on screen.
@@ -271,7 +395,8 @@ export default function App() {
         height: Math.round(rect.height)
       })
     }
-    if (next !== view) updateStudio(commitEdit(studio, next))
+    // Not an edit of the user's, so not a step to undo.
+    if (next !== view) updateStudio(commitEdit(studio, next), false, false)
   }, [studio, compositorVersion, updateStudio])
 
   // The widgets draw from the same chat, activity and viewer data the panels
@@ -298,6 +423,8 @@ export default function App() {
     )
     setSelectedSource(source.id)
     if (!keepOpen) setSourceModal(null)
+    // A new alert box goes straight to its studio, where it is given its look.
+    if (!exists && source.kind === 'alert') setSourceTool({ tool: 'alert', id: source.id })
   }
 
   /* ---------------- bootstrap + subscriptions ---------------- */
@@ -774,6 +901,9 @@ export default function App() {
           onChange={updateStudio}
           onAdd={() => openSourceModal('add')}
           onEdit={openSourceModal}
+          onTool={openSourceTool}
+          onRename={setRenamingSource}
+          history={editHistory}
           broadcasting={snapshot.broadcasting}
           encoding={snapshot.studio.encoding}
           ingest={snapshot.ingest}
@@ -799,6 +929,10 @@ export default function App() {
           onChange={updateStudio}
           onAdd={() => openSourceModal('add')}
           onEdit={openSourceModal}
+          onTool={openSourceTool}
+          renamingSource={renamingSource}
+          onRenameSource={setRenamingSource}
+          history={editHistory}
           onEnable={() => updateStudio({ ...config.studio, enabled: true }, true)}
           onPack={(mode) => void openPackModal(mode)}
         />
@@ -1313,6 +1447,25 @@ export default function App() {
             onApply={(source) => submitSource(source, true)}
           />
         )}
+      </AnimatePresence>
+
+      {/* ---------------- transform, filters, alert studio ---------------- */}
+      <AnimatePresence>
+        {(() => {
+          if (!sourceTool) return null
+          const view = editedStudio(config.studio)
+          const source = activeScene(view).sources.find((s) => s.id === sourceTool.id)
+          if (!source) return null
+          const key = `${sourceTool.tool}-${source.id}`
+          const common = {
+            source,
+            onPatch: (change: Partial<SceneSource>) => patchEditedSource(source.id, change),
+            onClose: () => setSourceTool(null)
+          }
+          if (sourceTool.tool === 'transform') return <TransformModal key={key} studio={view} {...common} />
+          if (sourceTool.tool === 'filters') return <FiltersModal key={key} {...common} />
+          return <AlertModal key={key} {...common} />
+        })()}
       </AnimatePresence>
 
       {/* ---------------- account login ---------------- */}

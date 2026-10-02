@@ -3422,3 +3422,357 @@ textarea.input {
   padding: 16px;
   overflow: hidden;
 }
+
+/* ============================================================
+   Right-click menus
+   ============================================================ */
+
+.menu {
+  position: fixed;
+  z-index: 200;
+  min-width: 210px;
+  padding: 5px;
+  border-radius: var(--r-md);
+  background: #171a29;
+  border: 1px solid var(--stroke-hi);
+  box-shadow: var(--shadow);
+  font-size: 12.5px;
+  user-select: none;
+}
+.menu.sub {
+  position: absolute;
+  left: calc(100% - 2px);
+  top: -6px;
+}
+.menu.sub.flip {
+  left: auto;
+  right: calc(100% - 2px);
+}
+.menu.sub.up {
+  top: auto;
+  bottom: -6px;
+}
+.menu-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  color: var(--text);
+  cursor: default;
+  white-space: nowrap;
+}
+.menu-item:hover,
+.menu-item.open {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.menu-item.disabled {
+  color: var(--text-faint);
+  background: none;
+}
+.menu-item.danger:not(.disabled) {
+  color: var(--live);
+}
+.menu-label {
+  flex: 1;
+}
+.menu-tick {
+  display: grid;
+  place-items: center;
+  width: 14px;
+  color: var(--accent-2);
+}
+.menu-shortcut {
+  margin-left: 18px;
+  font-size: 11px;
+  color: var(--text-faint);
+}
+.menu-more {
+  display: grid;
+  place-items: center;
+  margin-right: -4px;
+  color: var(--text-faint);
+  transform: rotate(-90deg);
+}
+.menu-sep {
+  height: 1px;
+  margin: 5px 6px;
+  background: var(--stroke);
+}
+
+/* ============================================================
+   Stage handles: edges, rotation, cropping
+   ============================================================ */
+
+.studio-handle.n,
+.studio-handle.s {
+  left: calc(50% - 6px);
+  cursor: ns-resize;
+}
+.studio-handle.n {
+  top: -6px;
+}
+.studio-handle.s {
+  bottom: -6px;
+}
+.studio-handle.e,
+.studio-handle.w {
+  top: calc(50% - 6px);
+  cursor: ew-resize;
+}
+.studio-handle.e {
+  right: -6px;
+}
+.studio-handle.w {
+  left: -6px;
+}
+.studio-rotate {
+  position: absolute;
+  left: calc(50% - 6px);
+  top: -30px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 1.5px #fff, 0 2px 6px rgba(0, 0, 0, 0.5);
+  pointer-events: auto;
+  cursor: grab;
+}
+.studio-rotate::after {
+  content: '';
+  position: absolute;
+  left: 5px;
+  top: 12px;
+  width: 1.5px;
+  height: 12px;
+  background: var(--accent);
+}
+/* Green, as the other studio apps show a crop. */
+.studio-selection.cropping {
+  box-shadow: 0 0 0 1.5px var(--ok), 0 0 0 2.5px rgba(0, 0, 0, 0.45);
+}
+.studio-selection.cropping .studio-handle {
+  box-shadow: 0 0 0 1.5px var(--ok), 0 2px 6px rgba(0, 0, 0, 0.5);
+}
+
+/* ============================================================
+   Transform, filters and the alert studio
+   ============================================================ */
+
+/* These dialogs change what is on the stage as they are used, so they sit to
+   one side and leave it in view. */
+.overlay.light {
+  background: rgba(4, 5, 10, 0.18);
+  backdrop-filter: none;
+  place-items: center end;
+}
+.modal.tool-modal {
+  width: min(430px, 100%);
+}
+.modal.tool-modal.wide {
+  width: min(680px, 100%);
+}
+.tool-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+.tool-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  column-gap: 14px;
+}
+.tool-grid .field {
+  min-width: 0;
+}
+.tool-grid .wide,
+.tool-grid .section-label {
+  grid-column: 1 / -1;
+}
+.tool-grid .hint.wide {
+  margin-bottom: 12px;
+}
+.modal-body.tool-split {
+  display: grid;
+  grid-template-columns: 230px 1fr;
+  gap: 18px;
+  align-items: start;
+}
+.tool-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  position: sticky;
+  top: 0;
+}
+.tool-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 0 6px 0 10px;
+  border-radius: var(--r-sm);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  background: rgba(255, 255, 255, 0.03);
+}
+.tool-row:hover {
+  background: rgba(255, 255, 255, 0.07);
+}
+.tool-row.active {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 50%, transparent);
+}
+.tool-row.off .studio-row-name {
+  color: var(--text-faint);
+}
+.tool-row .studio-row-name {
+  flex: 1;
+}
+.tool-add {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 7px 10px;
+  border-radius: var(--r-sm);
+  text-align: left;
+  background: rgba(255, 255, 255, 0.03);
+  box-shadow: inset 0 0 0 1px var(--stroke);
+}
+.tool-add:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.tool-add:disabled {
+  opacity: 0.45;
+}
+.tool-add .t {
+  font-size: 12.5px;
+  font-weight: 700;
+}
+.tool-settings {
+  min-width: 0;
+}
+
+.modal.alert-modal {
+  width: min(980px, 100%);
+}
+.alert-name {
+  width: 220px;
+}
+.alert-preview {
+  display: block;
+  width: 100%;
+  max-height: 230px;
+  object-fit: contain;
+  border-radius: var(--r-md);
+  background: #000;
+  box-shadow: inset 0 0 0 1px var(--stroke);
+}
+.alert-bar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin: 12px 0 4px;
+}
+.alert-bar .btn {
+  flex-shrink: 0;
+}
+.alert-timeline {
+  flex: 1;
+  min-width: 0;
+}
+.alert-timeline-bar {
+  position: relative;
+  display: flex;
+  height: 22px;
+  border-radius: 6px;
+  overflow: hidden;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.alert-timeline-bar span {
+  display: grid;
+  place-items: center;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  color: rgba(255, 255, 255, 0.85);
+}
+.alert-timeline-bar .wait {
+  background: repeating-linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.06) 0 6px,
+    rgba(255, 255, 255, 0.12) 6px 12px
+  );
+  color: var(--text-faint);
+}
+.alert-timeline-bar .enter {
+  background: var(--accent-2);
+  color: #04150f;
+}
+.alert-timeline-bar .hold {
+  background: color-mix(in srgb, var(--accent) 60%, #151827);
+}
+.alert-timeline-bar .exit {
+  background: var(--warn);
+  color: #1c1200;
+}
+.alert-timeline-words {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: #fff;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5);
+}
+.alert-timeline-scale {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 3px;
+  font-size: 10.5px;
+  font-family: var(--mono);
+  color: var(--text-faint);
+}
+.alert-scope {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: var(--r-md);
+  font-size: 12.5px;
+  color: var(--text-dim);
+  background: color-mix(in srgb, var(--accent-2) 8%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-2) 26%, transparent);
+}
+.alert-section {
+  margin-top: 6px;
+}
+.alert-field {
+  min-width: 0;
+}
+.alert-tokens {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.alert-tokens .chip {
+  font-family: var(--mono);
+}
+/* A setting this event has for itself, rather than from All events. */
+.alert-field.own .field label,
+.field.own label {
+  color: var(--accent-2);
+}
+.alert-field.own .field label::after,
+.field.own label::after {
+  content: ' - own';
+}

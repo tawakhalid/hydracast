@@ -14,7 +14,19 @@ const { ipcRenderer } = require('electron')
   restartStudio: (reason?: string) => ipcRenderer.invoke('studio:restart', reason),
   studioLog: (level: string, message: string) => ipcRenderer.send('studio:log', level, message),
   listCaptureSources: () => ipcRenderer.invoke('studio:capture-sources'),
-  readImage: async () => null,
+  // One picture is on offer: green on the left half, red on the right.
+  readImage: async (file: string) => {
+    if (file !== 'halves') return null
+    const canvas = document.createElement('canvas')
+    canvas.width = 640
+    canvas.height = 360
+    const ctx = canvas.getContext('2d')!
+    ctx.fillStyle = '#00ff00'
+    ctx.fillRect(0, 0, 320, 360)
+    ctx.fillStyle = '#ff0000'
+    ctx.fillRect(320, 0, 320, 360)
+    return canvas.toDataURL('image/png')
+  },
   readText: async () => null,
   mediaUrl: async () => '',
   findGameWindow: async () => null,
@@ -277,7 +289,121 @@ void (async () => {
     await wait(2200)
     const afterAlert = lit(compositor.canvas)
 
+    // ---- transform and filters ----
+    const at = (canvas: HTMLCanvasElement, x: number, y: number): number[] => {
+      const probe = document.createElement('canvas')
+      probe.width = 1
+      probe.height = 1
+      const ctx = probe.getContext('2d')!
+      ctx.drawImage(canvas, x, y, 1, 1, 0, 0, 1, 1)
+      return [...ctx.getImageData(0, 0, 1, 1).data.slice(0, 3)]
+    }
+    const show = async (sources: StudioConfig['scenes'][number]['sources'], ms = 400): Promise<void> => {
+      compositor.apply({ ...cut, activeSceneId: 'fx', scenes: [...cut.scenes, { id: 'fx', name: 'Fx', sources }] })
+      await wait(ms)
+    }
+    const picture = {
+      ...block('pic', '#000000'),
+      kind: 'image' as const,
+      path: 'halves'
+    }
+
+    // A tall bar turned on its side: lit to the left and right of centre, dark above and below.
+    await show([{ ...block('bar', '#ffffff'), x: 590, y: 110, width: 100, height: 500, rotation: 90 }])
+    const rotated = { side: at(compositor.canvas, 440, 360), above: at(compositor.canvas, 640, 160) }
+
+    await show([
+      {
+        ...block('grey', '#ff0000'),
+        filters: [{ id: 'f', kind: 'color' as const, name: 'c', enabled: true, saturation: -1 }]
+      }
+    ])
+    const grey = at(compositor.canvas, 640, 360)
+
+    await show([
+      {
+        ...block('round', '#ffffff'),
+        filters: [{ id: 'f', kind: 'mask' as const, name: 'm', enabled: true, shape: 'ellipse' as const }]
+      }
+    ])
+    const masked = { corner: at(compositor.canvas, 12, 12), centre: at(compositor.canvas, 640, 360) }
+
+    // The picture's left half cropped away and what is left stretched over the canvas.
+    await show([{ ...picture, cropLeft: 0.5, stretch: true }], 900)
+    const cropped = at(compositor.canvas, 200, 360)
+
+    // Mirrored, the red half is on the left.
+    await show([{ ...picture, flipH: true }], 600)
+    const flipped = at(compositor.canvas, 200, 360)
+
+    // The green half keyed out lets the blue behind it through; the red half stays.
+    await show(
+      [
+        block('behind', '#0000ff'),
+        {
+          ...picture,
+          filters: [
+            {
+              id: 'k',
+              kind: 'chroma' as const,
+              name: 'k',
+              enabled: true,
+              keyColor: '#00ff00',
+              similarity: 0.3,
+              smoothness: 0.05,
+              spill: 0.05
+            }
+          ]
+        }
+      ],
+      900
+    )
+    const keyed = { left: at(compositor.canvas, 200, 360), right: at(compositor.canvas, 1000, 360) }
+
+    // ---- an event with a look of its own, and a wait before it shows ----
+    const box = {
+      ...cut.scenes[3].sources[0],
+      template: '{amount}',
+      waitMs: 700,
+      amountColor: '#00ffff',
+      variants: { cheer: { amountColor: '#ff00ff', waitMs: 0 } }
+    }
+    const tinted = (canvas: HTMLCanvasElement): { cyan: boolean; magenta: boolean; any: boolean } => {
+      const probe = document.createElement('canvas')
+      probe.width = 320
+      probe.height = 180
+      const ctx = probe.getContext('2d')!
+      ctx.drawImage(canvas, 0, 0, 320, 180)
+      const data = ctx.getImageData(0, 0, 320, 180).data
+      const out = { cyan: false, magenta: false, any: false }
+      for (let i = 0; i < data.length; i += 4) {
+        const [r, g, b] = [data[i], data[i + 1], data[i + 2]]
+        if (r + g + b > 60) out.any = true
+        if (r < 90 && g > 150 && b > 150) out.cyan = true
+        if (r > 150 && g < 90 && b > 150) out.magenta = true
+      }
+      return out
+    }
+    await show([box], 300)
+    compositor.testAlert(box, 'gift')
+    await wait(350)
+    const waiting = tinted(compositor.canvas)
+    await wait(800)
+    const shared = tinted(compositor.canvas)
+    compositor.testAlert(box, 'cheer')
+    await wait(400)
+    const own = tinted(compositor.canvas)
+
     ipcRenderer.send('probe-done', {
+      rotated,
+      grey,
+      masked,
+      cropped,
+      flipped,
+      keyed,
+      waiting,
+      shared,
+      own,
       midFade,
       afterFade,
       afterCut,

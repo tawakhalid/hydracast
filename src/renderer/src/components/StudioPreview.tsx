@@ -6,23 +6,30 @@ import type {
 } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import type { IngestState } from '@shared/types'
-import type { Box, ResizeHandle, StudioConfig } from '@shared/studio'
+import type { Box, ResizeHandle, SceneSource, StudioConfig } from '@shared/studio'
 import {
   activeScene,
+  canCrop,
   commitEdit,
   containRect,
+  cropBox,
   editedStudio,
   hitTest,
   hugsItsContent,
   isDraftDirty,
   paintedSources,
   patchSource,
-  removeSource,
+  RESIZE_HANDLES,
   resizeBox,
+  rotationTo,
   snapMove
 } from '@shared/studio'
 import { compositor } from '../studio/compositor'
+import type { EditHistory, SourceActions, SourceTool } from '../studio/sourceMenu'
+import { copySource, pasteSource, remove, sourceMenu, transform } from '../studio/sourceMenu'
 import { PlusIcon, SignalIcon } from '../icons'
+import ContextMenu from './ContextMenu'
+import type { MenuState } from './ContextMenu'
 
 interface Props {
   studio: StudioConfig
@@ -31,13 +38,16 @@ interface Props {
   onChange: (next: StudioConfig) => void
   onAdd: () => void
   onEdit: (id: string) => void
+  /** Opens a source in its properties, transform or filters dialog. */
+  onTool: (tool: SourceTool, id: string) => void
+  onRename: (id: string) => void
+  history: EditHistory
   broadcasting: boolean
   encoding: boolean
   ingest: IngestState
   destinationCount: number
 }
 
-const HANDLES: ResizeHandle[] = ['nw', 'ne', 'sw', 'se']
 /** How close, in screen pixels, a dragged source snaps to an edge or centre. */
 const SNAP_PX = 8
 
@@ -55,6 +65,9 @@ export default function StudioPreview({
   onChange,
   onAdd,
   onEdit,
+  onTool,
+  onRename,
+  history,
   broadcasting,
   encoding,
   ingest,
@@ -64,6 +77,9 @@ export default function StudioPreview({
   const stageRef = useRef<HTMLDivElement>(null)
   const programRef = useRef<HTMLDivElement>(null)
   const [frame, setFrame] = useState({ width: 0, height: 0 })
+  const [menu, setMenu] = useState<MenuState | null>(null)
+  /** True while a handle is being dragged to crop rather than to resize. */
+  const [cropping, setCropping] = useState(false)
   // Re-render when a capture opens, closes or changes size.
   useSyncExternalStore(compositor.subscribe, compositor.getVersion)
 
@@ -123,26 +139,42 @@ export default function StudioPreview({
     return { x: (clientX - rect.left) * k, y: (clientY - rect.top) * k }
   }
 
-  /** Follows the pointer until it is released, applying each new box. */
-  const track = (compute: (ev: PointerEvent) => Box, sourceId: string): void => {
+  const actions: SourceActions = {
+    view,
+    edit,
+    select: onSelect,
+    open: onTool,
+    rename: onRename,
+    add: onAdd,
+    history
+  }
+
+  const whole = (box: Box): Box => ({
+    x: Math.round(box.x),
+    y: Math.round(box.y),
+    width: Math.round(box.width),
+    height: Math.round(box.height)
+  })
+
+  /** Follows the pointer until it is released, applying each change it makes. */
+  const track = (
+    compute: (ev: PointerEvent) => Partial<SceneSource>,
+    sourceId: string,
+    done?: () => void
+  ): void => {
     const onMove = (ev: PointerEvent): void => {
-      const box = compute(ev)
       const current = editedStudio(studioRef.current)
       onChange(
         commitEdit(
           studioRef.current,
-          patchSource(current, current.activeSceneId, sourceId, {
-            x: Math.round(box.x),
-            y: Math.round(box.y),
-            width: Math.round(box.width),
-            height: Math.round(box.height)
-          })
+          patchSource(current, current.activeSceneId, sourceId, compute(ev))
         )
       )
     }
     const onUp = (): void => {
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
+      done?.()
     }
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
@@ -162,7 +194,9 @@ export default function StudioPreview({
       const moved = { ...start, x: start.x + now.x - point.x, y: start.y + now.y - point.y }
       const current = editedStudio(studioRef.current)
       // Ctrl is the usual "let me place this freely" modifier.
-      return ev.ctrlKey ? moved : snapMove(moved, current.width, current.height, SNAP_PX / scale)
+      return whole(
+        ev.ctrlKey ? moved : snapMove(moved, current.width, current.height, SNAP_PX / scale)
+      )
     }, hit.id)
   }
 
@@ -170,31 +204,87 @@ export default function StudioPreview({
     if (e.button !== 0 || !selected) return
     e.stopPropagation()
     e.preventDefault()
-    const start: Box = {
-      x: selected.x,
-      y: selected.y,
-      width: selected.width,
-      height: selected.height
+    stageRef.current?.focus()
+    const start = selected
+    const rotation = start.rotation ?? 0
+
+    // Alt - or Ctrl - turns the drag into a crop: the picture stays where it
+    // is and the edge closes in over it.
+    if ((e.altKey || e.ctrlKey) && canCrop(start.kind)) {
+      setCropping(true)
+      track(
+        (ev) => {
+          const now = toCanvas(ev.clientX, ev.clientY)
+          const next = cropBox(start, handle, now.x, now.y)
+          return { ...next, ...whole(next) }
+        },
+        start.id,
+        () => setCropping(false)
+      )
+      return
     }
+
+    const shaped = hugsItsContent(start)
+    const corner = handle.length === 2
     // A capture or an image has a shape of its own to keep; a chat box or a
     // colour block is whatever shape it is dragged to. Shift swaps the two.
-    const keepAspect = hugsItsContent(selected) !== e.shiftKey
+    const keepAspect = shaped !== e.shiftKey
     track((ev) => {
       const now = toCanvas(ev.clientX, ev.clientY)
-      return resizeBox(start, handle, now.x, now.y, keepAspect)
-    }, selected.id)
+      const box = whole(resizeBox(start, handle, now.x, now.y, keepAspect, rotation))
+      // Pulling one edge of a picture, or a corner with Shift, changes its
+      // shape, which only a stretched source can take.
+      return shaped && (!corner || !keepAspect) ? { ...box, stretch: true } : box
+    }, start.id)
+  }
+
+  const startRotate = (e: ReactPointerEvent): void => {
+    if (e.button !== 0 || !selected) return
+    e.stopPropagation()
+    e.preventDefault()
+    stageRef.current?.focus()
+    const start = selected
+    track((ev) => {
+      const now = toCanvas(ev.clientX, ev.clientY)
+      return { rotation: rotationTo(start, now.x, now.y, ev.shiftKey) }
+    }, start.id)
   }
 
   const onKeyDown = (e: ReactKeyboardEvent): void => {
+    const key = e.key.toLowerCase()
+    if (e.ctrlKey && !e.shiftKey && !e.altKey && key === 'v') {
+      e.preventDefault()
+      pasteSource(actions, selected)
+      return
+    }
     if (!selected) return
+    if (e.ctrlKey && !e.shiftKey && !e.altKey) {
+      const commands: Record<string, () => void> = {
+        c: () => copySource(actions, selected),
+        e: () => onTool('transform', selected.id),
+        r: () => transform(actions, selected, 'reset'),
+        f: () => transform(actions, selected, 'fit'),
+        s: () => transform(actions, selected, 'stretch'),
+        d: () => transform(actions, selected, 'center')
+      }
+      if (commands[key]) {
+        e.preventDefault()
+        commands[key]()
+        return
+      }
+    }
+    if (e.key === 'F2') {
+      e.preventDefault()
+      onRename(selected.id)
+      return
+    }
     if (e.key === 'Escape') {
       onSelect(null)
       return
     }
     if (e.key === 'Delete' || e.key === 'Backspace') {
       e.preventDefault()
-      edit(removeSource(view, view.activeSceneId, selected.id))
-      onSelect(null)
+      remove(actions, selected)
       return
     }
     const step = e.shiftKey ? 10 : 1
@@ -215,11 +305,12 @@ export default function StudioPreview({
     )
   }
 
-  const place = (box: Box): CSSProperties => ({
+  const place = (box: Box & { rotation?: number }): CSSProperties => ({
     left: box.x * scale,
     top: box.y * scale,
     width: box.width * scale,
-    height: box.height * scale
+    height: box.height * scale,
+    transform: box.rotation ? `rotate(${box.rotation}deg)` : undefined
   })
 
   // Sources that should be on screen but have nothing to show yet.
@@ -239,6 +330,19 @@ export default function StudioPreview({
           if (hit) onEdit(hit.id)
         }}
         onKeyDown={onKeyDown}
+        onContextMenu={(e) => {
+          e.preventDefault()
+          stageRef.current?.focus()
+          const point = toCanvas(e.clientX, e.clientY)
+          // Right-clicking inside the selection keeps it, even where another
+          // source lies on top; anywhere else picks what is under the pointer.
+          const hit = hitTest(scene, point.x, point.y)
+          const kept =
+            selected && hitTest({ ...scene, sources: [selected] }, point.x, point.y) ? selected : null
+          const target = kept ?? hit
+          onSelect(target?.id ?? null)
+          setMenu({ x: e.clientX, y: e.clientY, items: sourceMenu(actions, target) })
+        }}
       >
         {waiting.map((s) => {
           const info = compositor.infoFor(s)
@@ -253,11 +357,29 @@ export default function StudioPreview({
         })}
 
         {selected && (
-          <div className={`studio-selection ${selected.locked ? 'locked' : ''}`} style={place(selected)}>
-            {!selected.locked &&
-              HANDLES.map((h) => (
-                <span key={h} className={`studio-handle ${h}`} onPointerDown={startResize(h)} />
-              ))}
+          <div
+            className={`studio-selection ${selected.locked ? 'locked' : ''} ${cropping ? 'cropping' : ''}`}
+            style={place(selected)}
+          >
+            {!selected.locked && (
+              <>
+                {RESIZE_HANDLES.map((h) => (
+                  <span
+                    key={h}
+                    className={`studio-handle ${h}`}
+                    title={
+                      canCrop(selected.kind) ? 'Drag to resize - hold Alt or Ctrl to crop' : undefined
+                    }
+                    onPointerDown={startResize(h)}
+                  />
+                ))}
+                <span
+                  className="studio-rotate"
+                  title="Drag to rotate - hold Shift for steps of 15 degrees"
+                  onPointerDown={startRotate}
+                />
+              </>
+            )}
           </div>
         )}
       </div>
@@ -275,6 +397,8 @@ export default function StudioPreview({
           </p>
         </div>
       )}
+
+      {menu && <ContextMenu menu={menu} onClose={() => setMenu(null)} />}
 
       {studioMode && (
         <div className="studio-program" title="What the audience sees right now">

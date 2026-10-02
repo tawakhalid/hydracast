@@ -11,6 +11,8 @@
  * that decide where a source lands on screen can be unit tested.
  */
 import type { EncoderKind } from './types'
+import type { SourceFilter } from './filters'
+import { ensureFilters } from './filters'
 
 export type SourceKind =
   | 'display'
@@ -90,7 +92,9 @@ export function isVisual(kind: SourceKind): boolean {
  * uptime counter, because a box that re-shaped itself every second would never
  * stay where it was put.
  */
-export function hugsItsContent(source: Pick<SceneSource, 'kind' | 'fromFile'>): boolean {
+export function hugsItsContent(source: Pick<SceneSource, 'kind' | 'fromFile' | 'stretch'>): boolean {
+  // Stretched, the content takes the box's shape instead of the other way round.
+  if (source.stretch) return false
   switch (source.kind) {
     case 'display':
     case 'window':
@@ -110,6 +114,47 @@ export function hugsItsContent(source: Pick<SceneSource, 'kind' | 'fromFile'>): 
 }
 
 export type GameMode = 'auto' | 'fullscreen' | 'window'
+
+export type BlendMode =
+  | 'normal'
+  | 'add'
+  | 'screen'
+  | 'multiply'
+  | 'overlay'
+  | 'lighten'
+  | 'darken'
+  | 'difference'
+
+export const BLEND_MODES: { value: BlendMode; label: string }[] = [
+  { value: 'normal', label: 'Normal' },
+  { value: 'add', label: 'Add' },
+  { value: 'screen', label: 'Screen' },
+  { value: 'multiply', label: 'Multiply' },
+  { value: 'overlay', label: 'Overlay' },
+  { value: 'lighten', label: 'Lighten' },
+  { value: 'darken', label: 'Darken' },
+  { value: 'difference', label: 'Difference' }
+]
+
+/** The most of its content a source can have cropped away, per axis. */
+export const MAX_CROP = 0.95
+
+/** Whether a kind is a picture that can be cropped, rather than something drawn to fit. */
+export function canCrop(kind: SourceKind): boolean {
+  switch (kind) {
+    case 'display':
+    case 'window':
+    case 'game':
+    case 'camera':
+    case 'image':
+    case 'slideshow':
+    case 'media':
+    case 'browser':
+      return true
+    default:
+      return false
+  }
+}
 
 /** How a source arrives or leaves. A slide is named for the way it travels. */
 export type AnimationKind =
@@ -180,6 +225,73 @@ export type LabelKind =
 
 /** The activity kinds an alert box can announce. */
 export const ALERT_KINDS = ['follow', 'subscription', 'gift', 'cheer', 'raid', 'donation'] as const
+export type AlertKind = (typeof ALERT_KINDS)[number]
+
+export const ALERT_KIND_LABELS: Record<AlertKind, string> = {
+  follow: 'Follow',
+  subscription: 'Subscription',
+  gift: 'Gifted subs',
+  cheer: 'Cheer',
+  raid: 'Raid',
+  donation: 'Tip'
+}
+
+/** What a template can have filled in, and what each stands for. */
+export const ALERT_VARIABLES: { token: string; label: string }[] = [
+  { token: 'name', label: 'Who it was' },
+  { token: 'amount', label: 'How much - bits, months, viewers, a tip' },
+  { token: 'detail', label: 'What they did, in words' },
+  { token: 'message', label: 'The message they left' },
+  { token: 'platform', label: 'Where it happened' }
+]
+
+/** How the filled-in words of an alert move while it is up. */
+export type TextEffect = 'none' | 'wave' | 'bounce' | 'pulse' | 'shake'
+
+export const TEXT_EFFECTS: { value: TextEffect; label: string }[] = [
+  { value: 'none', label: 'Still' },
+  { value: 'wave', label: 'Wave' },
+  { value: 'bounce', label: 'Bounce' },
+  { value: 'pulse', label: 'Pulse' },
+  { value: 'shake', label: 'Shake' }
+]
+
+/**
+ * The settings of an alert box that one kind of event may have its own
+ * version of. Anything a variant leaves out is taken from the box.
+ */
+export const ALERT_VARIANT_KEYS = [
+  'template',
+  'path',
+  'imagePlace',
+  'soundPath',
+  'volume',
+  'monitor',
+  'duration',
+  'waitMs',
+  'enter',
+  'exit',
+  'animMs',
+  'exitMs',
+  'textDelayMs',
+  'textEnter',
+  'textEffect',
+  'color',
+  'accentColor',
+  'amountColor',
+  'messageColor',
+  'fontFamily',
+  'bold',
+  'italic',
+  'uppercase',
+  'outline',
+  'outlineColor',
+  'background',
+  'backgroundColor',
+  'backgroundOpacity'
+] as const satisfies readonly (keyof SceneSource)[]
+
+export type AlertVariant = Partial<Pick<SceneSource, (typeof ALERT_VARIANT_KEYS)[number]>>
 
 export interface Box {
   x: number
@@ -215,6 +327,22 @@ export interface SceneSource extends Box {
   /** Mirror the picture left-to-right / top-to-bottom. */
   flipH?: boolean
   flipV?: boolean
+  /** Degrees clockwise about the centre of the box. */
+  rotation?: number
+  /**
+   * How much of the content is cut off each side, as a fraction of its own
+   * size - so a crop still fits when a window or a camera changes resolution.
+   */
+  cropLeft?: number
+  cropTop?: number
+  cropRight?: number
+  cropBottom?: number
+  /** Fill the box whatever the content's shape, instead of fitting inside it. */
+  stretch?: boolean
+  /** How the source is combined with what is behind it. */
+  blend?: BlendMode
+  /** Applied in order to the picture before it reaches the canvas. */
+  filters?: SourceFilter[]
 
   /** Absolute path of an image, media or text file. */
   path?: string
@@ -228,6 +356,8 @@ export interface SceneSource extends Box {
   shuffle?: boolean
   /** Media file: start again from the beginning when its scene is shown. */
   restartOnActivate?: boolean
+  /** Media file or slide show that does not loop: show nothing once it has finished. */
+  hideWhenDone?: boolean
   /** Playback speed, 1 = normal. */
   speed?: number
   /** 0-1, for anything that makes sound. */
@@ -250,8 +380,22 @@ export interface SceneSource extends Box {
    * `{message}` and `{platform}` are filled in; a line left empty is dropped.
    */
   template?: string
-  /** Alert box: the colour of the line carrying the name. */
+  /** Alert box: the colour of the name wherever the template puts it. */
   accentColor?: string
+  /** Alert box: the colours of the amount and of the sender's own message. */
+  amountColor?: string
+  messageColor?: string
+  /** Alert box: how long an alert waits before it appears, ms. */
+  waitMs?: number
+  /** Alert box: how long leaving takes, ms; arriving takes `animMs`. */
+  exitMs?: number
+  /** Alert box: how long after the picture the words arrive, ms, and how. */
+  textDelayMs?: number
+  textEnter?: AnimationKind
+  /** Alert box: how the filled-in words move while the alert is up. */
+  textEffect?: TextEffect
+  /** Alert box: the events that look different from the rest, and how. */
+  variants?: Partial<Record<AlertKind, AlertVariant>>
   /** Alert box: whether its image sits above the text or behind it. */
   imagePlace?: 'above' | 'behind'
   /** Alert box: a sound played as each alert appears. */
@@ -271,6 +415,10 @@ export interface SceneSource extends Box {
   bold?: boolean
   italic?: boolean
   align?: TextAlign
+  /** Where text sits in a box taller than it. */
+  valign?: 'top' | 'middle' | 'bottom'
+  /** Text read from a file: show only this many of its last lines. 0 = all of it. */
+  chatLines?: number
   uppercase?: boolean
   /** Fade the text from `color` at the top to `color2` at the bottom. */
   gradient?: boolean
@@ -290,6 +438,8 @@ export interface SceneSource extends Box {
   pageFps?: number
   /** CSS injected into the page, as OBS does to make its background clear. */
   css?: string
+  /** Browser source: load the page afresh each time its scene goes on air. */
+  refreshOnActivate?: boolean
 
   /** The scene a scene source shows. */
   sceneId?: string
@@ -331,7 +481,21 @@ const TEXT_STYLE: Partial<SceneSource> = {
 export const DEFAULT_ALERT_TEMPLATE = '{name}\n{detail} {amount}\n{message}'
 
 /** What every source has whatever its kind. */
-export const COMMON_DEFAULTS: Partial<SceneSource> = { enter: 'none', exit: 'none', animMs: 400 }
+export const COMMON_DEFAULTS: Partial<SceneSource> = {
+  enter: 'none',
+  exit: 'none',
+  animMs: 400,
+  flipH: false,
+  flipV: false,
+  rotation: 0,
+  cropLeft: 0,
+  cropTop: 0,
+  cropRight: 0,
+  cropBottom: 0,
+  stretch: false,
+  blend: 'normal',
+  filters: []
+}
 
 /**
  * What each kind starts with, and what a saved source is topped up with when a
@@ -349,12 +513,14 @@ export const SOURCE_DEFAULTS: Record<SourceKind, Partial<SceneSource>> = {
     transition: 'fade',
     transitionMs: 700,
     loop: true,
-    shuffle: false
+    shuffle: false,
+    hideWhenDone: false
   },
   media: {
     path: '',
     loop: true,
     restartOnActivate: true,
+    hideWhenDone: true,
     speed: 1,
     volume: 1,
     muted: false,
@@ -365,7 +531,7 @@ export const SOURCE_DEFAULTS: Record<SourceKind, Partial<SceneSource>> = {
     flipH: false,
     flipV: false
   },
-  text: { ...TEXT_STYLE, text: 'Your text here', fromFile: false, path: '' },
+  text: { ...TEXT_STYLE, text: 'Your text here', fromFile: false, path: '', valign: 'middle', chatLines: 0 },
   color: { color: '#7c5cff' },
   browser: {
     url: '',
@@ -373,7 +539,8 @@ export const SOURCE_DEFAULTS: Record<SourceKind, Partial<SceneSource>> = {
     pageHeight: 720,
     pageFps: 30,
     css: DEFAULT_BROWSER_CSS,
-    muted: false
+    muted: false,
+    refreshOnActivate: false
   },
   scene: { sceneId: '' },
   folder: { collapsed: false },
@@ -402,17 +569,25 @@ export const SOURCE_DEFAULTS: Record<SourceKind, Partial<SceneSource>> = {
     alertKinds: [...ALERT_KINDS],
     template: DEFAULT_ALERT_TEMPLATE,
     accentColor: '#7c5cff',
+    amountColor: '#ffd166',
+    messageColor: '#ffffff',
     enter: 'pop',
     exit: 'fade',
     animMs: 350,
+    exitMs: 350,
+    waitMs: 0,
+    textDelayMs: 0,
+    textEnter: 'none',
+    textEffect: 'none',
+    variants: {},
     path: '',
     imagePlace: 'above',
     soundPath: '',
     volume: 1,
     monitor: 'off'
   },
-  viewers: { ...TEXT_STYLE, prefix: 'Viewers: ' },
-  label: { ...TEXT_STYLE, labelKind: 'uptime', prefix: '' }
+  viewers: { ...TEXT_STYLE, prefix: 'Viewers: ', valign: 'middle' },
+  label: { ...TEXT_STYLE, labelKind: 'uptime', prefix: '', valign: 'middle' }
 }
 
 export interface Scene {
@@ -641,8 +816,105 @@ function ensureSource(raw: Partial<SceneSource>, index: number): SceneSource {
     x: num(raw.x, 0),
     y: num(raw.y, 0),
     width: Math.max(MIN_SOURCE_SIZE, num(raw.width, 320)),
-    height: Math.max(MIN_SOURCE_SIZE, num(raw.height, 180))
+    height: Math.max(MIN_SOURCE_SIZE, num(raw.height, 180)),
+    rotation: normalizeAngle(num(raw.rotation, 0)),
+    ...cropOf(raw),
+    stretch: !!raw.stretch,
+    blend: BLEND_MODES.some((b) => b.value === raw.blend) ? raw.blend : 'normal',
+    filters: ensureFilters(raw.filters),
+    ...(kind === 'alert' ? { variants: ensureVariants(raw.variants) } : {})
   }
+}
+
+/** Keeps of an alert box's variants only the events and settings that exist. */
+function ensureVariants(raw: unknown): Partial<Record<AlertKind, AlertVariant>> {
+  const out: Partial<Record<AlertKind, AlertVariant>> = {}
+  if (!raw || typeof raw !== 'object') return out
+  for (const kind of ALERT_KINDS) {
+    const variant = (raw as Record<string, unknown>)[kind]
+    if (!variant || typeof variant !== 'object') continue
+    const kept: Record<string, unknown> = {}
+    for (const key of ALERT_VARIANT_KEYS) {
+      const value = (variant as Record<string, unknown>)[key]
+      if (['string', 'number', 'boolean'].includes(typeof value)) kept[key] = value
+    }
+    out[kind] = kept as AlertVariant
+  }
+  return out
+}
+
+/** An alert box as it is for one kind of event: its own settings over the box's. */
+export function alertFor(source: SceneSource, kind: string): SceneSource {
+  const variant = source.variants?.[kind as AlertKind]
+  return variant ? { ...source, ...variant } : source
+}
+
+/** How an alert's time is spent, ms from the moment it reaches the head of the queue. */
+export interface AlertTiming {
+  /** Nothing is shown before this. */
+  delay: number
+  enter: number
+  /** Fully up, between arriving and leaving. */
+  hold: number
+  exit: number
+  /** When the words start to arrive, from the same moment. */
+  textAt: number
+  total: number
+}
+
+export function alertTiming(source: SceneSource): AlertTiming {
+  const shown = clamp(num(source.duration, 6), 1, 120) * 1000
+  const delay = clamp(num(source.waitMs, 0), 0, 30000)
+  // Arriving and leaving share the time on screen; they never overrun it.
+  const enter = Math.min(clamp(num(source.animMs, 350), 0, 5000), shown / 2)
+  const exit = Math.min(clamp(num(source.exitMs, num(source.animMs, 350)), 0, 5000), shown / 2)
+  const textDelay = Math.min(clamp(num(source.textDelayMs, 0), 0, 30000), Math.max(0, shown - exit))
+  return {
+    delay,
+    enter,
+    hold: shown - enter - exit,
+    exit,
+    textAt: delay + textDelay,
+    total: delay + shown
+  }
+}
+
+/** Degrees brought into -180 (exclusive) to 180. */
+export function normalizeAngle(degrees: number): number {
+  const turned = ((degrees % 360) + 360) % 360
+  return turned > 180 ? turned - 360 : turned
+}
+
+type Crop = Required<Pick<SceneSource, 'cropLeft' | 'cropTop' | 'cropRight' | 'cropBottom'>>
+
+/**
+ * A source's crop, in range. Each side is held to what the opposite side has
+ * left, so the two can never meet and leave nothing to show.
+ */
+export function cropOf(source: Partial<SceneSource>): Crop {
+  const side = (value: unknown): number => clamp(num(value, 0), 0, MAX_CROP)
+  const pair = (a: number, b: number): [number, number] =>
+    a + b <= MAX_CROP ? [a, b] : [a, Math.max(0, MAX_CROP - a)]
+  const [cropLeft, cropRight] = pair(side(source.cropLeft), side(source.cropRight))
+  const [cropTop, cropBottom] = pair(side(source.cropTop), side(source.cropBottom))
+  return { cropLeft, cropTop, cropRight, cropBottom }
+}
+
+/** The part of content `width` by `height` that a source's crop leaves, in its own pixels. */
+export function croppedRect(source: Partial<SceneSource>, width: number, height: number): Box {
+  const crop = cropOf(source)
+  return {
+    x: width * crop.cropLeft,
+    y: height * crop.cropTop,
+    width: Math.max(1, width * (1 - crop.cropLeft - crop.cropRight)),
+    height: Math.max(1, height * (1 - crop.cropTop - crop.cropBottom))
+  }
+}
+
+/** Where a source's content is painted in its box: fitted inside, or filling it. */
+export function contentRect(source: SceneSource, naturalWidth: number, naturalHeight: number): Box {
+  if (source.stretch) return { x: source.x, y: source.y, width: source.width, height: source.height }
+  return containRect(source, naturalWidth, naturalHeight)
 }
 
 function ensureChannel(raw: Partial<AudioChannel>, index: number): AudioChannel {
@@ -889,7 +1161,7 @@ export interface AlertContent {
 export function formatAlert(
   template: string | undefined,
   event: AlertContent
-): { text: string; accent: number[] } {
+): { text: string; accent: number[]; lines: AlertRun[][] } {
   const message = event.message ?? ''
   const values: Record<string, string> = {
     name: event.actor,
@@ -899,17 +1171,56 @@ export function formatAlert(
     platform: event.platform ?? ''
   }
   const lines: string[] = []
+  const runs: AlertRun[][] = []
   const accent: number[] = []
   for (const raw of (template?.trim() ? template : DEFAULT_ALERT_TEMPLATE).split('\n')) {
-    const line = raw
-      .replace(/\{(\w+)\}/g, (whole, token: string) => values[token.toLowerCase()] ?? whole)
-      .replace(/\s+/g, ' ')
-      .trim()
-    if (!line) continue
+    // The same line as runs: what was typed, and each value that was filled in.
+    const parts: AlertRun[] = []
+    let last = 0
+    for (const match of raw.matchAll(/\{(\w+)\}/g)) {
+      const token = match[1].toLowerCase()
+      if (!(token in values)) continue
+      parts.push({ text: raw.slice(last, match.index) })
+      parts.push({ text: values[token], token })
+      last = match.index! + match[0].length
+    }
+    parts.push({ text: raw.slice(last) })
+    const tidy = tidyRuns(parts)
+    if (!tidy.length) continue
     if (/\{name\}/i.test(raw)) accent.push(lines.length)
-    lines.push(line)
+    lines.push(tidy.map((r) => r.text).join(''))
+    runs.push(tidy)
   }
-  return { text: lines.join('\n'), accent }
+  return { text: lines.join('\n'), accent, lines: runs }
+}
+
+/** A stretch of an alert's line: typed text, or a value and the token it came from. */
+export interface AlertRun {
+  text: string
+  token?: string
+}
+
+/** Collapses the spaces of a line across its runs and drops what is left empty. */
+function tidyRuns(parts: AlertRun[]): AlertRun[] {
+  const out: AlertRun[] = []
+  let line = ''
+  for (const part of parts) {
+    let text = part.text.replace(/\s+/g, ' ')
+    if (!line || line.endsWith(' ')) text = text.replace(/^ /, '')
+    if (!text) continue
+    line += text
+    out.push({ ...part, text })
+  }
+  while (out.length) {
+    const tail = out[out.length - 1]
+    const trimmed = tail.text.replace(/ +$/, '')
+    if (trimmed) {
+      tail.text = trimmed
+      break
+    }
+    out.pop()
+  }
+  return out
 }
 
 /* ----------------------------------------------------------- studio mode ---
@@ -1240,6 +1551,148 @@ export function reorderSource(
   })
 }
 
+/** Moves a source in front of, or behind, every neighbour it has. See `reorderSource`. */
+export function orderSource(
+  studio: StudioConfig,
+  sceneId: string,
+  sourceId: string,
+  to: 'front' | 'back'
+): StudioConfig {
+  return mapScene(studio, sceneId, (scene) => {
+    const rows = toRows(scene)
+    const moving = rows.find((s) => s.id === sourceId)
+    if (!moving) return scene
+    const group = moving.groupId ?? null
+    const siblings = rows.filter((s) => (s.groupId ?? null) === group && s !== moving)
+    if (!siblings.length) return scene
+    if (to === 'front') return moveInScene(scene, sourceId, siblings[0].id, group)
+    // The very back of the list; tidying keeps a folder's source inside its folder.
+    return moveInScene(scene, sourceId, null, group)
+  })
+}
+
+/**
+ * A source ready to be put somewhere else: a copy with fresh ids. A folder is
+ * copied with what is in it, so the result is a list, front-most first.
+ */
+export function copySources(scene: Scene, sourceId: string, makeId: () => string): SceneSource[] {
+  const rows = toRows(scene)
+  const source = rows.find((s) => s.id === sourceId)
+  if (!source) return []
+  const id = makeId()
+  const copy: SceneSource = structuredClone({ ...source, id })
+  if (source.kind !== 'folder') {
+    delete copy.groupId
+    return [copy]
+  }
+  const inside = rows
+    .filter((s) => s.groupId === source.id)
+    .map((s) => structuredClone({ ...s, id: makeId(), groupId: id }))
+  return [copy, ...inside]
+}
+
+/**
+ * Puts copied sources into a scene, in front of `beforeId` or of everything.
+ * Names are made unique, and filters get ids of their own.
+ */
+export function pasteSources(
+  studio: StudioConfig,
+  sceneId: string,
+  copied: SceneSource[],
+  makeId: () => string,
+  beforeId: string | null = null,
+  groupId: string | null = null
+): StudioConfig {
+  if (!copied.length) return studio
+  return mapScene(studio, sceneId, (scene) => {
+    const rows = toRows(scene)
+    const names = rows.map((s) => s.name)
+    const ids = new Map(copied.map((s) => [s.id, makeId()]))
+    const fresh = copied.map((s, i) => {
+      const name = uniqueName(s.name, names, sourceKindLabel(s.kind))
+      names.push(name)
+      const next: SceneSource = {
+        ...structuredClone(s),
+        id: ids.get(s.id)!,
+        name,
+        filters: (s.filters ?? []).map((f) => ({ ...f, id: makeId() }))
+      }
+      const parent = s.groupId ? ids.get(s.groupId) : undefined
+      if (parent) next.groupId = parent
+      else if (i === 0 && groupId && s.kind !== 'folder') next.groupId = groupId
+      else delete next.groupId
+      return next
+    })
+    let at = beforeId ? rows.findIndex((s) => s.id === beforeId) : 0
+    if (at < 0) at = 0
+    rows.splice(at, 0, ...fresh)
+    return tidyScene({ ...scene, sources: rows.reverse() })
+  })
+}
+
+/** Copies a source in place: the copy sits directly in front of the original. */
+export function duplicateSource(
+  studio: StudioConfig,
+  sceneId: string,
+  sourceId: string,
+  makeId: () => string
+): { studio: StudioConfig; id: string | null } {
+  const scene = studio.scenes.find((s) => s.id === sceneId)
+  const source = scene?.sources.find((s) => s.id === sourceId)
+  if (!scene || !source) return { studio, id: null }
+  const copied = copySources(scene, sourceId, makeId)
+  const before = new Set(scene.sources.map((s) => s.id))
+  const next = pasteSources(studio, sceneId, copied, makeId, sourceId, source.groupId ?? null)
+  const added = next.scenes
+    .find((s) => s.id === sceneId)!
+    .sources.filter((s) => !before.has(s.id))
+  // The copy of the source itself, rather than of something in its folder.
+  const top = added.find((s) => !s.groupId || before.has(s.groupId)) ?? added[0]
+  return { studio: next, id: top?.id ?? null }
+}
+
+/** Copies a scene, sources and all, and switches to the copy. */
+export function duplicateScene(
+  studio: StudioConfig,
+  sceneId: string,
+  makeId: () => string
+): StudioConfig {
+  const at = studio.scenes.findIndex((s) => s.id === sceneId)
+  if (at < 0) return studio
+  const scene = studio.scenes[at]
+  const ids = new Map(scene.sources.map((s) => [s.id, makeId()]))
+  const copy: Scene = {
+    id: makeId(),
+    name: uniqueName(
+      `${scene.name} copy`,
+      studio.scenes.map((s) => s.name),
+      'Scene'
+    ),
+    sources: scene.sources.map((s) => {
+      const next: SceneSource = {
+        ...structuredClone(s),
+        id: ids.get(s.id)!,
+        filters: (s.filters ?? []).map((f) => ({ ...f, id: makeId() }))
+      }
+      if (s.groupId && ids.has(s.groupId)) next.groupId = ids.get(s.groupId)!
+      return next
+    })
+  }
+  const scenes = [...studio.scenes]
+  scenes.splice(at + 1, 0, copy)
+  return { ...studio, scenes, activeSceneId: copy.id }
+}
+
+/** Moves a scene one place up (-1) or down (+1) its list. */
+export function moveScene(studio: StudioConfig, sceneId: string, delta: -1 | 1): StudioConfig {
+  const at = studio.scenes.findIndex((s) => s.id === sceneId)
+  const to = at + delta
+  if (at < 0 || to < 0 || to >= studio.scenes.length) return studio
+  const scenes = [...studio.scenes]
+  ;[scenes[at], scenes[to]] = [scenes[to], scenes[at]]
+  return { ...studio, scenes }
+}
+
 /* ------------------------------------------------------------- geometry ---*/
 
 /**
@@ -1278,50 +1731,306 @@ export function hugsContent(box: Box, naturalWidth: number, naturalHeight: numbe
   return Math.abs(fit.width - box.width) < 1.5 && Math.abs(fit.height - box.height) < 1.5
 }
 
+/** A point turned `degrees` clockwise about a centre. */
+export function rotatePoint(
+  x: number,
+  y: number,
+  centerX: number,
+  centerY: number,
+  degrees: number
+): { x: number; y: number } {
+  if (!degrees) return { x, y }
+  const a = (degrees * Math.PI) / 180
+  const cos = Math.cos(a)
+  const sin = Math.sin(a)
+  const dx = x - centerX
+  const dy = y - centerY
+  return { x: centerX + dx * cos - dy * sin, y: centerY + dx * sin + dy * cos }
+}
+
+const centerOf = (box: Box): { x: number; y: number } => ({
+  x: box.x + box.width / 2,
+  y: box.y + box.height / 2
+})
+
+/** A canvas point as a rotated box sees it: where it would be were the box upright. */
+export function toBoxSpace(box: Box, rotation: number, x: number, y: number): { x: number; y: number } {
+  const c = centerOf(box)
+  return rotatePoint(x, y, c.x, c.y, -rotation)
+}
+
+/**
+ * Carries an edit made to a rotated box in its own upright space back to the
+ * canvas. Rotation is about the centre, and resizing moves the centre, so the
+ * new box is shifted to keep the corner that was held still where it was.
+ */
+function fromBoxSpace<T extends Box>(before: Box, rotation: number, after: T): T {
+  if (!rotation) return after
+  const c = centerOf(before)
+  const moved = centerOf(after)
+  const world = rotatePoint(moved.x, moved.y, c.x, c.y, rotation)
+  return { ...after, x: world.x - after.width / 2, y: world.y - after.height / 2 }
+}
+
 /** The front-most visible, unlocked source under a canvas point. */
 export function hitTest(scene: Scene, x: number, y: number): SceneSource | null {
   const sources = paintedSources(scene)
   for (let i = sources.length - 1; i >= 0; i--) {
     const s = sources[i]
     if (!s.visible || s.locked) continue
-    if (x >= s.x && x <= s.x + s.width && y >= s.y && y <= s.y + s.height) return s
+    const p = toBoxSpace(s, s.rotation ?? 0, x, y)
+    if (p.x >= s.x && p.x <= s.x + s.width && p.y >= s.y && p.y <= s.y + s.height) return s
   }
   return null
 }
 
-export type ResizeHandle = 'nw' | 'ne' | 'sw' | 'se'
+export type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w'
+
+export const RESIZE_HANDLES: ResizeHandle[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']
+
+const sidesOf = (handle: ResizeHandle): { west: boolean; east: boolean; north: boolean; south: boolean } => ({
+  west: handle.includes('w'),
+  east: handle.includes('e'),
+  north: handle.includes('n'),
+  south: handle.includes('s')
+})
 
 /**
- * Drags one corner of a box to a canvas point, holding the opposite corner
- * still. With `keepAspect` the box keeps its shape and follows whichever axis
- * the pointer has travelled further along.
+ * Drags a corner or an edge of a box to a canvas point, holding the opposite
+ * one still. A corner with `keepAspect` keeps the box's shape and follows
+ * whichever axis the pointer has travelled further along; an edge only ever
+ * moves its own side. `rotation` is the box's, in degrees.
  */
 export function resizeBox(
   box: Box,
   handle: ResizeHandle,
   pointerX: number,
   pointerY: number,
-  keepAspect: boolean
+  keepAspect: boolean,
+  rotation = 0
 ): Box {
-  const west = handle === 'nw' || handle === 'sw'
-  const north = handle === 'nw' || handle === 'ne'
+  const { west, east, north, south } = sidesOf(handle)
+  const p = toBoxSpace(box, rotation, pointerX, pointerY)
   const anchorX = west ? box.x + box.width : box.x
   const anchorY = north ? box.y + box.height : box.y
 
-  let width = Math.max(MIN_SOURCE_SIZE, west ? anchorX - pointerX : pointerX - anchorX)
-  let height = Math.max(MIN_SOURCE_SIZE, north ? anchorY - pointerY : pointerY - anchorY)
+  let width = west || east ? Math.max(MIN_SOURCE_SIZE, west ? anchorX - p.x : p.x - anchorX) : box.width
+  let height =
+    north || south ? Math.max(MIN_SOURCE_SIZE, north ? anchorY - p.y : p.y - anchorY) : box.height
 
-  if (keepAspect && box.width > 0 && box.height > 0) {
+  const corner = (west || east) && (north || south)
+  if (corner && keepAspect && box.width > 0 && box.height > 0) {
     const scale = Math.max(width / box.width, height / box.height)
     width = Math.max(MIN_SOURCE_SIZE, box.width * scale)
     height = Math.max(MIN_SOURCE_SIZE, box.height * scale)
   }
 
-  return {
+  return fromBoxSpace(box, rotation, {
     x: west ? anchorX - width : anchorX,
     y: north ? anchorY - height : anchorY,
     width,
     height
+  })
+}
+
+/** A source's place and its crop, which a crop drag changes together. */
+export type CroppedBox = Box & Crop
+
+/**
+ * Drags a corner or an edge inwards to crop, or back out to uncrop. The
+ * content stays exactly where it is and at the size it is: only the edge
+ * moves over it, as far out as the content's own edge and no further.
+ */
+export function cropBox(
+  source: Box & Partial<SceneSource>,
+  handle: ResizeHandle,
+  pointerX: number,
+  pointerY: number
+): CroppedBox {
+  const rotation = source.rotation ?? 0
+  const crop = cropOf(source)
+  const box: Box = { x: source.x, y: source.y, width: source.width, height: source.height }
+  const p = toBoxSpace(box, rotation, pointerX, pointerY)
+  const { west, east, north, south } = sidesOf(handle)
+
+  /**
+   * One axis. `near` and `far` are the crop on the side at the box's start and
+   * at its end; a mirrored source shows its content's far side at the start.
+   */
+  const axis = (
+    start: number,
+    size: number,
+    cropStart: number,
+    cropEnd: number,
+    pointer: number,
+    dragStart: boolean,
+    dragEnd: boolean
+  ): { start: number; size: number; cropStart: number; cropEnd: number } => {
+    if (!dragStart && !dragEnd) return { start, size, cropStart, cropEnd }
+    const shown = Math.max(0.0001, 1 - cropStart - cropEnd)
+    // What the content would measure on the canvas with nothing cropped.
+    const full = size / shown
+    const least = MIN_SOURCE_SIZE / full
+    if (dragStart) {
+      const next = clamp(cropStart + (pointer - start) / full, 0, Math.max(0, 1 - cropEnd - least))
+      const limited = Math.min(next, Math.max(cropStart, MAX_CROP - cropEnd))
+      return {
+        start: start + (limited - cropStart) * full,
+        size: size - (limited - cropStart) * full,
+        cropStart: limited,
+        cropEnd
+      }
+    }
+    const next = clamp(cropEnd + (start + size - pointer) / full, 0, Math.max(0, 1 - cropStart - least))
+    const limited = Math.min(next, Math.max(cropEnd, MAX_CROP - cropStart))
+    return { start, size: size - (limited - cropEnd) * full, cropStart, cropEnd: limited }
+  }
+
+  const flipH = !!source.flipH
+  const flipV = !!source.flipV
+  const h = axis(
+    box.x,
+    box.width,
+    flipH ? crop.cropRight : crop.cropLeft,
+    flipH ? crop.cropLeft : crop.cropRight,
+    p.x,
+    west,
+    east
+  )
+  const v = axis(
+    box.y,
+    box.height,
+    flipV ? crop.cropBottom : crop.cropTop,
+    flipV ? crop.cropTop : crop.cropBottom,
+    p.y,
+    north,
+    south
+  )
+
+  return fromBoxSpace(box, rotation, {
+    x: h.start,
+    y: v.start,
+    width: h.size,
+    height: v.size,
+    cropLeft: flipH ? h.cropEnd : h.cropStart,
+    cropRight: flipH ? h.cropStart : h.cropEnd,
+    cropTop: flipV ? v.cropEnd : v.cropStart,
+    cropBottom: flipV ? v.cropStart : v.cropEnd
+  })
+}
+
+/**
+ * Sets a source's crop by number. As with a crop drag, the content stays put
+ * and the box closes in on what is left of it.
+ */
+export function applyCrop(source: SceneSource, change: Partial<Crop>): CroppedBox {
+  const was = cropOf(source)
+  const next = cropOf({ ...was, ...change })
+  const fullWidth = source.width / Math.max(0.0001, 1 - was.cropLeft - was.cropRight)
+  const fullHeight = source.height / Math.max(0.0001, 1 - was.cropTop - was.cropBottom)
+  // Mirrored, the content's right-hand side is the one at the box's left.
+  const startX = source.flipH ? next.cropRight - was.cropRight : next.cropLeft - was.cropLeft
+  const startY = source.flipV ? next.cropBottom - was.cropBottom : next.cropTop - was.cropTop
+  const box: Box = { x: source.x, y: source.y, width: source.width, height: source.height }
+  return fromBoxSpace(box, source.rotation ?? 0, {
+    x: source.x + startX * fullWidth,
+    y: source.y + startY * fullHeight,
+    width: Math.max(MIN_SOURCE_SIZE, fullWidth * (1 - next.cropLeft - next.cropRight)),
+    height: Math.max(MIN_SOURCE_SIZE, fullHeight * (1 - next.cropTop - next.cropBottom)),
+    ...next
+  })
+}
+
+/** The angle, in degrees, that turning a box to point its top at a canvas point gives it. */
+export function rotationTo(box: Box, pointerX: number, pointerY: number, snap: boolean): number {
+  const c = centerOf(box)
+  let degrees = (Math.atan2(pointerY - c.y, pointerX - c.x) * 180) / Math.PI + 90
+  if (snap) degrees = Math.round(degrees / 15) * 15
+  else {
+    // The quarter turns are the ones wanted exactly, so they pull a little.
+    const quarter = Math.round(degrees / 90) * 90
+    if (Math.abs(degrees - quarter) < 3) degrees = quarter
+  }
+  return normalizeAngle(Math.round(degrees * 10) / 10)
+}
+
+export type TransformAction =
+  | 'reset'
+  | 'flipH'
+  | 'flipV'
+  | 'fit'
+  | 'stretch'
+  | 'center'
+  | 'centerH'
+  | 'centerV'
+  | 'rotateCW'
+  | 'rotateCCW'
+  | 'rotate180'
+
+const NO_CROP: Crop = { cropLeft: 0, cropTop: 0, cropRight: 0, cropBottom: 0 }
+
+/**
+ * What one of the Transform menu's commands changes about a source. `natural`
+ * is the size of its content before any crop, when it has one.
+ */
+export function transformSource(
+  source: SceneSource,
+  action: TransformAction,
+  canvasWidth: number,
+  canvasHeight: number,
+  natural: { width: number; height: number } | null
+): Partial<SceneSource> {
+  const rotation = source.rotation ?? 0
+  // On its side, a source fills the canvas with its width up the height.
+  const sideways = Math.abs(Math.abs(rotation) - 90) < 45
+  const spanX = sideways ? canvasHeight : canvasWidth
+  const spanY = sideways ? canvasWidth : canvasHeight
+  const centred = (width: number, height: number): Box => ({
+    x: Math.round((canvasWidth - width) / 2),
+    y: Math.round((canvasHeight - height) / 2),
+    width: Math.round(width),
+    height: Math.round(height)
+  })
+
+  switch (action) {
+    case 'flipH':
+      return { flipH: !source.flipH }
+    case 'flipV':
+      return { flipV: !source.flipV }
+    case 'rotateCW':
+      return { rotation: normalizeAngle(rotation + 90) }
+    case 'rotateCCW':
+      return { rotation: normalizeAngle(rotation - 90) }
+    case 'rotate180':
+      return { rotation: normalizeAngle(rotation + 180) }
+    case 'center':
+      return centred(source.width, source.height)
+    case 'centerH':
+      return { x: Math.round((canvasWidth - source.width) / 2) }
+    case 'centerV':
+      return { y: Math.round((canvasHeight - source.height) / 2) }
+    case 'stretch':
+      return { ...centred(spanX, spanY), stretch: true }
+    case 'fit': {
+      // Something with no shape of its own simply fills the canvas.
+      if (!hugsItsContent({ ...source, stretch: false })) return { ...centred(spanX, spanY), stretch: false }
+      const shape = natural ? croppedRect(source, natural.width, natural.height) : source
+      const fitted = containRect({ x: 0, y: 0, width: spanX, height: spanY }, shape.width, shape.height)
+      return { ...centred(fitted.width, fitted.height), stretch: false }
+    }
+    case 'reset': {
+      const upright = { rotation: 0, flipH: false, flipV: false, stretch: false, ...NO_CROP }
+      if (!natural || !hugsItsContent({ ...source, stretch: false })) return upright
+      // Its own size, or as much of that as the canvas has room for.
+      const scale = Math.min(1, canvasWidth / natural.width, canvasHeight / natural.height)
+      return {
+        ...upright,
+        x: 0,
+        y: 0,
+        width: Math.max(MIN_SOURCE_SIZE, Math.round(natural.width * scale)),
+        height: Math.max(MIN_SOURCE_SIZE, Math.round(natural.height * scale))
+      }
+    }
   }
 }
 

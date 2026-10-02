@@ -50,6 +50,26 @@ import { ANIMATION_FIELDS, isSourceComplete, SOURCE_FIELDS } from '../src/shared
 import { animationFrame, COMMON_DEFAULTS, ensureTransition, formatAlert } from '../src/shared/studio'
 import { buildPack, installPack, readPack, withoutData } from '../src/shared/pack'
 import type { CaptureSource, SceneSource, StudioConfig } from '../src/shared/studio'
+import {
+  alertFor,
+  alertTiming,
+  applyCrop,
+  contentRect,
+  copySources,
+  cropBox,
+  cropOf,
+  croppedRect,
+  duplicateScene,
+  duplicateSource,
+  moveScene,
+  normalizeAngle,
+  orderSource,
+  pasteSources,
+  rotatePoint,
+  rotationTo,
+  transformSource
+} from '../src/shared/studio'
+import { cssFilter, ensureFilters, filterOf, maskRadius, newFilter, scrollOffset } from '../src/shared/filters'
 
 let failures = 0
 const check = (label: string, pass: boolean, extra = ''): void => {
@@ -726,6 +746,186 @@ check('a slide show keeps only the pictures the pack brought', byKind('slideshow
 check('nor choose which window is captured', byKind('window').captureId === undefined && byKind('window').captureName === undefined)
 check('an asset id that is not one is dropped', Object.keys(hostile.assets).join() === 'a1')
 check('an asset name is reduced to a file name', hostile.assets.a1.name === 'evil.png', hostile.assets.a1.name)
+
+// ---- transform ---------------------------------------------------------------
+{
+  const near = (a: number, b: number): boolean => Math.abs(a - b) < 0.01
+  const boxAt = { x: 100, y: 100, width: 200, height: 100 }
+
+  check('an angle is kept within a half turn either way', normalizeAngle(270) === -90 && normalizeAngle(-190) === 170 && normalizeAngle(180) === 180)
+
+  const turned = { ...source('t', boxAt), rotation: 90 }
+  const sceneT = { id: 's', name: 's', sources: [turned] }
+  check('a rotated source is hit where it is drawn', hitTest(sceneT, 200, 60)?.id === 't')
+  check('and not where it would be upright', hitTest(sceneT, 110, 150) === null)
+
+  const east = resizeBox(boxAt, 'e', 350, 400, true)
+  check('an edge handle moves only its own side', east.width === 250 && east.height === 100 && east.x === 100 && east.y === 100)
+  const north = resizeBox(boxAt, 'n', 0, 50, false)
+  check('the top edge holds the bottom still', north.y === 50 && north.height === 150 && north.width === 200)
+
+  // Turned a quarter, the box's own east edge points down the canvas.
+  const pulled = resizeBox(boxAt, 'e', 200, 300, false, 90)
+  const corner = (b: typeof boxAt, lx: number, ly: number): { x: number; y: number } =>
+    rotatePoint(b.x + lx * b.width, b.y + ly * b.height, b.x + b.width / 2, b.y + b.height / 2, 90)
+  const beforeW = corner(boxAt, 0, 0.5)
+  const afterW = corner(pulled, 0, 0.5)
+  check('resizing a rotated box follows the pointer along its own axis', near(pulled.width, 250) && near(pulled.height, 100), `${pulled.width}x${pulled.height}`)
+  check('and the opposite edge stays where it was on the canvas', near(beforeW.x, afterW.x) && near(beforeW.y, afterW.y), `${afterW.x},${afterW.y}`)
+
+  const pic = source('p', { kind: 'image', path: 'a.png', x: 0, y: 0, width: 400, height: 200 })
+  const cropL = cropBox(pic, 'w', 100, 100)
+  check('dragging an edge inwards crops that side', near(cropL.cropLeft, 0.25) && cropL.x === 100 && cropL.width === 300 && cropL.height === 200)
+  const cropBack = cropBox({ ...pic, ...cropL }, 'w', -500, 100)
+  check('dragging it back out uncrops, and stops at the content\'s edge', cropBack.cropLeft === 0 && near(cropBack.x, 0) && near(cropBack.width, 400))
+  const cropCorner = cropBox(pic, 'se', 300, 150)
+  check('a corner crops both of its sides', near(cropCorner.cropRight, 0.25) && near(cropCorner.cropBottom, 0.25) && cropCorner.x === 0 && cropCorner.width === 300 && cropCorner.height === 150)
+  const cropAll = cropBox(pic, 'w', 5000, 100)
+  check('a crop always leaves something to show', cropAll.width >= 16 && cropAll.cropLeft < 1)
+  const mirrored = cropBox({ ...pic, flipH: true }, 'w', 100, 100)
+  check('on a mirrored source the left handle crops the content\'s right', near(mirrored.cropRight, 0.25) && mirrored.cropLeft === 0)
+
+  const typed = applyCrop(pic, { cropTop: 0.5 })
+  check('a crop set by number closes the box in the same way', typed.y === 100 && typed.height === 100 && typed.cropTop === 0.5 && typed.width === 400)
+  check('opposite crops cannot meet', cropOf({ cropLeft: 0.9, cropRight: 0.9 }).cropRight < 0.1)
+  const part = croppedRect({ cropLeft: 0.25, cropTop: 0.5 }, 800, 400)
+  check('a crop is a share of the content, whatever its size', part.x === 200 && part.y === 200 && part.width === 600 && part.height === 200)
+
+  check('a stretched source does not hug its content', hugsItsContent({ kind: 'image', stretch: true }) === false && hugsItsContent({ kind: 'image' }))
+  const filled = contentRect({ ...pic, stretch: true }, 100, 100)
+  const fitted = contentRect(pic, 100, 100)
+  check('stretched content fills the box; otherwise it fits inside', filled.width === 400 && fitted.width === 200 && fitted.x === 100)
+
+  const natural = { width: 1920, height: 1080 }
+  const cam = source('c', { kind: 'camera', x: 50, y: 60, width: 320, height: 180 })
+  const fit = transformSource(cam, 'fit', 1280, 720, natural)
+  check('fit to screen fills the canvas at the content\'s shape', fit.x === 0 && fit.y === 0 && fit.width === 1280 && fit.height === 720 && fit.stretch === false)
+  const fitTall = transformSource({ ...cam, cropLeft: 0.5 }, 'fit', 1280, 720, natural)
+  check('fitting a cropped source fits what the crop leaves', fitTall.height === 720 && fitTall.width === 640 && fitTall.x === 320, JSON.stringify(fitTall))
+  const sideways = transformSource({ ...cam, rotation: 90 }, 'fit', 1280, 720, natural)
+  check('a source on its side is fitted the other way up', sideways.width === 720 && sideways.height === 405, JSON.stringify(sideways))
+  const stretched = transformSource(cam, 'stretch', 1280, 720, natural)
+  check('stretch to screen covers the canvas and gives up the shape', stretched.width === 1280 && stretched.height === 720 && stretched.stretch === true)
+  const centred = transformSource(cam, 'center', 1280, 720, natural)
+  check('centre on screen moves without resizing', centred.x === 480 && centred.y === 270 && centred.width === 320)
+  check('centre horizontally leaves the height alone', JSON.stringify(transformSource(cam, 'centerH', 1280, 720, natural)) === '{"x":480}')
+  check('flips toggle', transformSource(cam, 'flipH', 1280, 720, natural).flipH === true && transformSource({ ...cam, flipV: true }, 'flipV', 1280, 720, natural).flipV === false)
+  check('quarter turns add up', transformSource({ ...cam, rotation: 90 }, 'rotateCW', 1280, 720, natural).rotation === 180 && transformSource(cam, 'rotateCCW', 1280, 720, natural).rotation === -90)
+  const reset = transformSource({ ...cam, rotation: 30, cropLeft: 0.2, flipH: true, stretch: true }, 'reset', 1280, 720, natural)
+  check('reset undoes rotation, crop, flip and stretch', reset.rotation === 0 && reset.cropLeft === 0 && reset.flipH === false && reset.stretch === false)
+  check('and returns the source to its own size, as far as the canvas allows', reset.width === 1280 && reset.height === 720 && reset.x === 0)
+
+  check('the rotate handle pointing right is a quarter turn', rotationTo(boxAt, 500, 150, false) === 90)
+  check('near a quarter turn it settles on it', rotationTo(boxAt, 500, 155, false) === 90)
+  check('with snapping it moves in steps of fifteen', rotationTo(boxAt, 300, 60, true) % 15 === 0)
+}
+
+// ---- copy, duplicate, order, scenes --------------------------------------------
+{
+  let n = 0
+  const id = (): string => `n${++n}`
+  let studio = base()
+  for (const s of ['a', 'b', 'c']) studio = addSource(studio, sceneId, source(s))
+  const names = (st: StudioConfig): string => activeScene(st).sources.map((s) => s.name).join()
+
+  check('bring to front', names(orderSource(studio, sceneId, 'a', 'front')) === 'b,c,a')
+  check('send to back', names(orderSource(studio, sceneId, 'c', 'back')) === 'c,a,b')
+  check('already at the front changes nothing', activeScene(orderSource(studio, sceneId, 'c', 'front')) === activeScene(studio))
+
+  const dup = duplicateSource(studio, sceneId, 'b', id)
+  check('a duplicate sits directly in front of its original', names(dup.studio) === 'a,b,b 2,c', names(dup.studio))
+  check('with an id of its own, reported back', !!dup.id && dup.id !== 'b' && activeScene(dup.studio).sources[2].id === dup.id)
+
+  const withFx = patchSource(studio, sceneId, 'a', { filters: [newFilter('f1', 'blur')] })
+  const dupFx = duplicateSource(withFx, sceneId, 'a', id)
+  const copyOfA = activeScene(dupFx.studio).sources.find((s) => s.id === dupFx.id)!
+  check('a duplicate keeps its filters, under ids of their own', copyOfA.filters!.length === 1 && copyOfA.filters![0].id !== 'f1' && copyOfA.filters![0].kind === 'blur')
+
+  let grouped = addSource(studio, sceneId, source('f', { kind: 'folder' }))
+  grouped = dropSource(grouped, sceneId, 'b', 'f', 'into')
+  grouped = dropSource(grouped, sceneId, 'c', 'f', 'into')
+  const copied = copySources(activeScene(grouped), 'f', id)
+  check('copying a folder copies what is in it', copied.length === 3 && copied[0].kind === 'folder' && copied.slice(1).every((s) => s.groupId === copied[0].id))
+  const pasted = pasteSources(grouped, sceneId, copied, id)
+  const pastedScene = activeScene(pasted)
+  const newFolder = pastedScene.sources[pastedScene.sources.length - 1]
+  check('pasting it adds a second folder in front, holding the copies', newFolder.kind === 'folder' && newFolder.id !== 'f' && pastedScene.sources.filter((s) => s.groupId === newFolder.id).length === 2)
+  check('the originals are untouched', pastedScene.sources.filter((s) => s.groupId === 'f').length === 2 && pastedScene.sources.length === 7)
+  check('a source copied out of a folder is pasted loose', copySources(activeScene(grouped), 'b', id)[0].groupId === undefined)
+
+  const second = addScene(studio, 'two', 'Two')
+  const twin = duplicateScene({ ...second, activeSceneId: sceneId }, sceneId, id)
+  check('a duplicated scene follows its original and is switched to', twin.scenes[1].name === 'Scene copy' && twin.activeSceneId === twin.scenes[1].id && twin.scenes.length === 3)
+  check('its sources are copies with ids of their own', twin.scenes[1].sources.length === 3 && twin.scenes[1].sources.every((s) => !['a', 'b', 'c'].includes(s.id)))
+  const twinGrouped = duplicateScene(grouped, sceneId, id).scenes[1]
+  const twinFolder = twinGrouped.sources.find((s) => s.kind === 'folder')!
+  check('folders in a duplicated scene still hold their sources', twinFolder.id !== 'f' && twinGrouped.sources.filter((s) => s.groupId === twinFolder.id).length === 2)
+  check('scenes move up and down their list', moveScene(second, 'two', -1).scenes[0].id === 'two' && moveScene(second, 'two', 1) === second)
+}
+
+// ---- filters -----------------------------------------------------------------
+{
+  check('no filters, no canvas filter', cssFilter([]) === '' && cssFilter(undefined) === '')
+  check('a colour filter left at rest changes nothing', cssFilter([newFilter('a', 'color')]) === '')
+  const css = cssFilter([{ ...newFilter('a', 'color'), saturation: -1, hue: 90 }, { ...newFilter('b', 'blur'), radius: 4 }])
+  check('filters are applied in list order', css === 'saturate(0.000) hue-rotate(90deg) blur(4px)', css)
+  check('a filter switched off is skipped', cssFilter([{ ...newFilter('b', 'blur'), enabled: false }]) === '')
+  check('a shadow can be left to its caller', cssFilter([newFilter('s', 'shadow')], true) === '' && cssFilter([newFilter('s', 'shadow')]).startsWith('drop-shadow('))
+  check('the first enabled filter of a kind is the one used', filterOf([{ ...newFilter('a', 'mask'), enabled: false }, newFilter('b', 'mask')], 'mask')?.id === 'b')
+  check('a rounding of 50 is a pill', maskRadius({ ...newFilter('m', 'mask'), corner: 50 }, 400, 100) === 50)
+  const off = scrollOffset({ ...newFilter('s', 'scroll'), speedX: -100, speedY: 0 }, 2.5, 200, 100)
+  check('a scroll wraps at the source\'s own size, either way', off.dx === 150 && off.dy === 0, JSON.stringify(off))
+
+  const cleaned = ensureFilters([
+    { id: 'k', kind: 'chroma', keyColor: 'javascript:alert(1)', similarity: 9, smoothness: 'x' },
+    { id: 'z', kind: 'not-a-filter' },
+    null,
+    { kind: 'mask', shape: 'star', corner: -5 }
+  ])
+  check('filters of an unknown kind are dropped', cleaned.length === 2 && cleaned[0].kind === 'chroma' && cleaned[1].kind === 'mask')
+  check('a filter\'s settings are brought into range', cleaned[0].similarity === 1 && cleaned[0].smoothness === 0.08 && cleaned[0].keyColor === '#00ff00')
+  check('and its choices to ones that exist', cleaned[1].shape === 'rounded' && cleaned[1].corner === 0 && cleaned[1].enabled === true)
+  check('a source gets at most sixteen filters', ensureFilters(Array.from({ length: 40 }, (_, i) => ({ id: `f${i}`, kind: 'blur' }))).length === 16)
+
+  const loaded = ensureStudio({ scenes: [{ id: 's', name: 's', sources: [{ id: 'x', kind: 'image', rotation: 450, cropLeft: 5, blend: 'nope', filters: [{ kind: 'blur', radius: 999 }] } as never] }] }, true).scenes[0].sources[0]
+  check('a saved source is brought into range on load', loaded.rotation === 90 && loaded.cropLeft === 0.95 && loaded.blend === 'normal' && loaded.filters![0].radius === 60)
+  const old = ensureStudio({ scenes: [{ id: 's', name: 's', sources: [{ id: 'x', kind: 'image' } as never] }] }, true).scenes[0].sources[0]
+  check('a source saved before transforms existed is upright and whole', old.rotation === 0 && old.cropLeft === 0 && old.stretch === false && old.filters!.length === 0 && old.blend === 'normal')
+}
+
+// ---- the alert studio ------------------------------------------------------------
+{
+  const cheer = { actor: 'Ada', detail: 'cheered', amountLabel: '500 bits', message: 'gg', platform: 'Twitch' }
+  const runs = formatAlert('{name} sent {amount}!', cheer).lines[0]
+  check('a line is split into what was typed and what was filled in', runs.map((r) => `${r.token ?? '-'}:${r.text}`).join('|') === 'name:Ada|-: sent |amount:500 bits|-:!', JSON.stringify(runs))
+  check('a value that came up empty takes its spaces with it', formatAlert('{detail} {amount}', { actor: 'A', detail: 'followed' }).lines[0].map((r) => r.text).join('') === 'followed')
+  check('runs and text agree', formatAlert(undefined, cheer).lines.map((l) => l.map((r) => r.text).join('')).join('\n') === formatAlert(undefined, cheer).text)
+
+  const box = { ...source('al', { kind: 'alert' }), ...SOURCE_DEFAULTS.alert, duration: 6, animMs: 500, exitMs: 1000, waitMs: 2000, textDelayMs: 300 } as SceneSource
+  const t = alertTiming(box)
+  check('an alert\'s time is its wait, arriving, holding and leaving', t.delay === 2000 && t.enter === 500 && t.hold === 4500 && t.exit === 1000 && t.total === 8000, JSON.stringify(t))
+  check('the words arrive after the wait and their own delay', t.textAt === 2300)
+  const rushed = alertTiming({ ...box, duration: 1, animMs: 5000, exitMs: 5000 })
+  check('arriving and leaving never overrun the time on screen', rushed.enter === 500 && rushed.exit === 500 && rushed.hold === 0)
+
+  const custom = { ...box, template: 'shared', variants: { raid: { template: '{name} raids!', accentColor: '#ff0000' } } } as SceneSource
+  check('an event with settings of its own uses them', alertFor(custom, 'raid').template === '{name} raids!' && alertFor(custom, 'raid').accentColor === '#ff0000')
+  check('and takes the rest from the box', alertFor(custom, 'raid').duration === 6)
+  check('other events are as the box is', alertFor(custom, 'follow') === custom)
+
+  const saved = ensureStudio({ scenes: [{ id: 's', name: 's', sources: [{ id: 'a', kind: 'alert', variants: { raid: { template: 'x', nope: 1, variants: {} }, bogus: { template: 'y' } } } as never] }] }, true).scenes[0].sources[0]
+  check('only real events and real settings survive a load', Object.keys(saved.variants!).join() === 'raid' && Object.keys(saved.variants!.raid!).join() === 'template')
+  check('an alert box\'s own picture and each event\'s are separate resources', resourceKey(alertFor({ ...custom, id: 'q', path: 'a.png', variants: { raid: { path: 'b.webm' } } }, 'raid')) === 'alert:q:b.webm')
+
+  const carrying = addSource(base(), sceneId, { ...custom, soundPath: 'C:\\s\\ding.mp3', variants: { raid: { path: 'C:\\s\\raid.webm', soundPath: 'C:\\s\\horn.mp3' } } })
+  const built = buildPack(carrying, [sceneId], { name: 'p', author: '', description: '' }, false)
+  const packedAlert = built.pack.scenes[0].sources[0]
+  check('a pack carries each event\'s picture and sound', Object.values(built.files).sort().join() === 'C:\\s\\ding.mp3,C:\\s\\horn.mp3,C:\\s\\raid.webm' && packedAlert.variants!.raid!.path!.startsWith('asset:'))
+  const strange = readPack({ ...JSON.parse(JSON.stringify(built.pack)), scenes: [{ id: 'x', name: 'x', sources: [{ ...packedAlert, variants: { raid: { path: 'C:\\Users\\me\\private.png', soundPath: packedAlert.variants!.raid!.soundPath } } }] }] }) as ReturnType<typeof withoutData>
+  const landed = installPack(base(), strange, Object.fromEntries(Object.keys(built.files).map((k) => [k, `D:\\packs\\${k}`])), () => `i${++counter}`, false).scenes[1].sources[0]
+  check('an installed event points at the files the pack brought', landed.variants!.raid!.soundPath!.startsWith('D:\\packs\\'))
+  check('and never at a file on the installer\'s disk', landed.variants!.raid!.path === '')
+}
 
 console.log(failures ? `\n${failures} FAILED` : '\nALL CHECKS PASSED')
 process.exit(failures ? 1 : 0)
