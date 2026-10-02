@@ -155,6 +155,44 @@ type.
 
 A source with filters shows an **fx** tag in the list; click it to open them.
 
+**Selecting several sources.** Shift- or Ctrl-click sources on the preview, Ctrl-click or
+Shift-click rows in the list, or press Ctrl+A. Dragging one of them moves them all, the arrow keys
+nudge them all, and right-clicking one offers what makes sense for a group: fit, centre, flip,
+group into a folder, copy, duplicate, remove, hide, lock.
+
+**Scene collections.** The picker at the top of **Scenes** switches between whole sets of scenes -
+one for each game, or one for streaming and one for recording. The button beside it makes a new
+collection, duplicates the one in use, renames or removes it. Switching changes what is on air.
+
+**Projectors.** Right-click the preview and choose **Projector** to show what is on air in a
+window of its own or fullscreen on any monitor - for a second screen, or a window another
+program can share. In Studio mode the preview can be projected too. Escape or a double-click
+closes a fullscreen projector.
+
+**Interact.** Right-click a browser source and choose **Interact** to click and type into the
+page behind it - to log in to an overlay, press play, or dismiss a banner.
+
+## Recording, replays and hotkeys
+
+Beside **Go live** are **Rec** and **Replay**. Both work with or without a broadcast, and with
+the built-in studio or with Streamlabs or OBS as the source: they copy the stream as it is
+encoded, so they cost no extra CPU or GPU.
+
+- **Rec** records to a file and shows how long it has been running. If the encoder restarts
+  mid-recording, it carries on in a new file marked *part 2* rather than stopping.
+- **Replay** switches the replay buffer on, which keeps the last moments of the stream. **Save
+  replay** then writes them to a file of their own.
+- The folder button opens where they are saved - `Videos\Hydracast` unless you choose otherwise.
+
+**Configuration -> Recording & hotkeys** sets the folder, the format (MKV, MP4, MOV or FLV; MKV
+is the default because it is whole even after a crash), how many seconds the replay buffer holds,
+and whether recording or the replay buffer start by themselves whenever you go live.
+
+The same tab sets **hotkeys**, which work while Hydracast is behind a game: go live, record,
+replay buffer, save a replay, Live / Studio mode, push to live, one per scene to switch to it,
+and one per mixer channel to mute it. Click a hotkey and press the keys; a letter or number needs
+Ctrl or Alt with it, function keys and the number pad work alone.
+
 **Transitions.** The **Transition** picker beside the Live / Studio switch sets how one scene
 gives way to the next on air: cut, fade, slide, zoom, or a **stinger** - a video (WebM keeps its
 transparency) played over the change, with the scene underneath swapped at the *cut* point you set.
@@ -168,8 +206,9 @@ events it announces - follow, subscription, gifted subs, cheer, raid, tip - each
 on the right a live preview, a **Test** button and its settings:
 
 - **Message** - a template, one line of the alert per line, with `{name}`, `{amount}`,
-  `{detail}`, `{message}` and `{platform}` filled in from the event (click a chip to insert one; a
-  line with nothing to say is left out). The typed text, the name, the amount and the sender's
+  `{detail}`, `{message}`, `{destination}` (the name you gave the destination the event came
+  from) and `{platform}` filled in from the event. They can be written `$name`, `$destination`
+  and so on as well. Click a chip to insert one; a line with nothing to say is left out. The typed text, the name, the amount and the sender's
   message each have their own colour, and the filled-in words can wave, bounce, pulse or shake.
   Font, bold, italic, uppercase, outline and background are here too.
 - **Timing and motion** - how long it waits before showing, how it arrives and how long that

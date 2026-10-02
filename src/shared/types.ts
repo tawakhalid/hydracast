@@ -2,6 +2,8 @@
  * Shared contract between the Electron main process and the renderer.
  * Everything crossing the IPC bridge is typed here.
  */
+import type { RecordingSettings, RecordingState } from './recording'
+import { DEFAULT_RECORDING } from './recording'
 import type { StudioConfig, StudioState } from './studio'
 
 export type PlatformKind =
@@ -190,6 +192,10 @@ export interface AppSettings {
   streamInfo: StreamInfoPlan
   /** Offer to set the category when a game comes to the front. */
   suggestGame: boolean
+  /** Where recordings and replays go, and in what shape. */
+  recording: RecordingSettings
+  /** Keys that work with Hydracast in the background: action -> accelerator. */
+  hotkeys: Record<string, string>
 }
 
 /**
@@ -613,6 +619,7 @@ export interface Snapshot {
   /** Keyed by platform id; every auth-capable destination appears. */
   auth: Record<string, AuthStatus>
   studio: StudioState
+  recording: RecordingState
   broadcasting: boolean
   sessionStartedAt: number | null
 }
@@ -739,7 +746,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   draftLayout: null,
   theme: 'midnight',
   streamInfo: { enabled: false, title: '', overrides: {}, categories: {} },
-  suggestGame: true
+  suggestGame: true,
+  recording: { ...DEFAULT_RECORDING },
+  hotkeys: {}
 }
 
 /**

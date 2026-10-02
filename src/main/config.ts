@@ -13,6 +13,7 @@ import {
 } from '@shared/types'
 import { DEFAULT_STUDIO, ensureStudio } from '@shared/studio'
 import type { StudioConfig } from '@shared/studio'
+import { ensureHotkeys, ensureRecording } from '@shared/recording'
 
 let configPath = ''
 let cache: AppConfig | null = null
@@ -55,7 +56,9 @@ function migrate(raw: Partial<AppConfig>): AppConfig {
     ...(raw.settings ?? {}),
     // Nested, so a config saved before a field existed does not arrive with
     // `overrides` undefined and blow up on the first lookup.
-    streamInfo: { ...base.settings.streamInfo, ...(raw.settings?.streamInfo ?? {}) }
+    streamInfo: { ...base.settings.streamInfo, ...(raw.settings?.streamInfo ?? {}) },
+    recording: ensureRecording(raw.settings?.recording),
+    hotkeys: ensureHotkeys(raw.settings?.hotkeys)
   })
   const platforms = (raw.platforms ?? base.platforms).map((p) => ({
     ...p,

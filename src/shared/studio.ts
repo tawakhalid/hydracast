@@ -242,7 +242,8 @@ export const ALERT_VARIABLES: { token: string; label: string }[] = [
   { token: 'amount', label: 'How much - bits, months, viewers, a tip' },
   { token: 'detail', label: 'What they did, in words' },
   { token: 'message', label: 'The message they left' },
-  { token: 'platform', label: 'Where it happened' }
+  { token: 'destination', label: 'Which of your destinations it happened on, by the name you gave it' },
+  { token: 'platform', label: 'The platform it happened on - Twitch, YouTube, Kick' }
 ]
 
 /** How the filled-in words of an alert move while it is up. */
@@ -693,6 +694,18 @@ export interface StudioDraft {
   activeSceneId: string
 }
 
+/**
+ * A set of scenes kept under a name: one for each kind of stream, or each
+ * game. The collection in use has its scenes in the studio itself; the others
+ * wait here.
+ */
+export interface SceneCollection {
+  id: string
+  name: string
+  scenes: Scene[]
+  activeSceneId: string
+}
+
 export interface StudioConfig {
   /**
    * True when Hydracast produces the stream itself. False keeps the original
@@ -715,6 +728,10 @@ export interface StudioConfig {
    * pushed live. Null in live mode, where every edit is on air at once.
    */
   draft: StudioDraft | null
+  /** The collection whose scenes these are. */
+  collection: { id: string; name: string }
+  /** Every other collection, with the scenes it holds. */
+  collections: SceneCollection[]
   /** Played whenever the scene on air changes. */
   transition: SceneTransition
   audio: {
@@ -748,6 +765,30 @@ export interface BrowserSourceOptions {
   fps: number
   css: string
   muted: boolean
+}
+
+/** A click, scroll or key press handed on to the page behind a browser source. */
+export interface BrowserInput {
+  type: 'mouseDown' | 'mouseUp' | 'mouseMove' | 'mouseWheel' | 'keyDown' | 'keyUp' | 'char'
+  /** Page pixels. */
+  x?: number
+  y?: number
+  button?: 'left' | 'middle' | 'right'
+  clickCount?: number
+  deltaX?: number
+  deltaY?: number
+  /** A key as Electron names it: "a", "Enter", "Backspace". */
+  keyCode?: string
+  modifiers?: string[]
+}
+
+/** A monitor a projector can be opened on. */
+export interface DisplayInfo {
+  id: number
+  label: string
+  width: number
+  height: number
+  primary: boolean
 }
 
 /** One painted region of a page, as raw BGRA pixels. */
@@ -786,6 +827,8 @@ export const DEFAULT_STUDIO: StudioConfig = {
   scenes: [{ id: DEFAULT_SCENE_ID, name: 'Scene', sources: [] }],
   activeSceneId: DEFAULT_SCENE_ID,
   draft: null,
+  collection: { id: 'collection-main', name: 'Scenes' },
+  collections: [],
   transition: { ...DEFAULT_TRANSITION },
   audio: {
     channels: [newAudioChannel('desktop', 'output', { id: '', name: 'Desktop audio' })]
@@ -1069,9 +1112,117 @@ export function ensureStudio(
       ? raw!.activeSceneId!
       : scenes[0].id,
     draft,
+    ...ensureCollections(raw),
     transition: ensureTransition(raw?.transition),
     audio: { channels: ensureChannels(raw?.audio, lifted) }
   }
+}
+
+function ensureCollections(
+  raw: Partial<StudioConfig> | undefined
+): Pick<StudioConfig, 'collection' | 'collections'> {
+  const base = DEFAULT_STUDIO.collection
+  const collection = {
+    id: typeof raw?.collection?.id === 'string' && raw.collection.id ? raw.collection.id : base.id,
+    name: (typeof raw?.collection?.name === 'string' && raw.collection.name.trim()) || base.name
+  }
+  const seen = new Set([collection.id])
+  const collections: SceneCollection[] = []
+  for (const [i, c] of (Array.isArray(raw?.collections) ? raw!.collections : []).entries()) {
+    if (!c || typeof c !== 'object') continue
+    const id = typeof c.id === 'string' && c.id ? c.id : `collection-${i}-${Date.now().toString(36)}`
+    if (seen.has(id)) continue
+    seen.add(id)
+    const scenes = ensureScenes(c.scenes)
+    if (!scenes.length) scenes.push({ id: `scene-${id}`, name: 'Scene', sources: [] })
+    collections.push({
+      id,
+      name: (typeof c.name === 'string' && c.name.trim()) || `Collection ${i + 2}`,
+      scenes,
+      activeSceneId: scenes.some((s) => s.id === c.activeSceneId) ? c.activeSceneId : scenes[0].id
+    })
+  }
+  return { collection, collections }
+}
+
+/** Every collection's id and name, the one in use first. */
+export function collectionList(studio: StudioConfig): { id: string; name: string }[] {
+  return [studio.collection, ...studio.collections.map(({ id, name }) => ({ id, name }))]
+}
+
+/** The collection in use, packed up the way the others are kept. */
+const shelved = (studio: StudioConfig): SceneCollection => ({
+  ...studio.collection,
+  scenes: studio.scenes,
+  activeSceneId: studio.activeSceneId
+})
+
+/**
+ * Puts another collection's scenes in use and shelves the current ones. What
+ * studio mode had not pushed belongs to the collection being left, so it goes.
+ */
+export function switchCollection(studio: StudioConfig, id: string): StudioConfig {
+  const next = studio.collections.find((c) => c.id === id)
+  if (!next) return studio
+  const scenes = next.scenes
+  return {
+    ...studio,
+    collection: { id: next.id, name: next.name },
+    collections: [...studio.collections.filter((c) => c.id !== id), shelved(studio)],
+    scenes,
+    activeSceneId: next.activeSceneId,
+    draft: studio.draft ? { scenes, activeSceneId: next.activeSceneId } : null
+  }
+}
+
+/** Starts a new collection - empty, or a copy of the one in use - and switches to it. */
+export function addCollection(
+  studio: StudioConfig,
+  name: string,
+  makeId: () => string,
+  copy = false
+): StudioConfig {
+  const id = makeId()
+  let scenes: Scene[]
+  let activeSceneId: string
+  if (copy) {
+    // Copies get ids of their own, so nothing in one collection can point into another.
+    const sceneIds = new Map(studio.scenes.map((s) => [s.id, makeId()]))
+    scenes = studio.scenes.map((scene) => {
+      const ids = new Map(scene.sources.map((s) => [s.id, makeId()]))
+      return {
+        id: sceneIds.get(scene.id)!,
+        name: scene.name,
+        sources: scene.sources.map((s) => {
+          const out: SceneSource = { ...structuredClone(s), id: ids.get(s.id)! }
+          if (s.groupId && ids.has(s.groupId)) out.groupId = ids.get(s.groupId)!
+          if (s.kind === 'scene') out.sceneId = sceneIds.get(s.sceneId ?? '') ?? ''
+          return out
+        })
+      }
+    })
+    activeSceneId = sceneIds.get(studio.activeSceneId) ?? scenes[0].id
+  } else {
+    activeSceneId = makeId()
+    scenes = [{ id: activeSceneId, name: 'Scene', sources: [] }]
+  }
+  const taken = collectionList(studio).map((c) => c.name)
+  const added: SceneCollection = { id, name: uniqueName(name, taken, 'Collection'), scenes, activeSceneId }
+  return switchCollection({ ...studio, collections: [...studio.collections, added] }, id)
+}
+
+export function renameCollection(studio: StudioConfig, name: string): StudioConfig {
+  const taken = studio.collections.map((c) => c.name)
+  return { ...studio, collection: { ...studio.collection, name: uniqueName(name, taken, 'Collection') } }
+}
+
+/** Removes the collection in use and switches to another. The last one cannot go. */
+export function removeCollection(studio: StudioConfig): StudioConfig {
+  const next = studio.collections[0]
+  if (!next) return studio
+  const gone = studio.collection.id
+  const switched = switchCollection(studio, next.id)
+  return { ...switched, collections: switched.collections.filter((c) => c.id !== gone) }
 }
 
 export function ensureTransition(raw: Partial<SceneTransition> | undefined): SceneTransition {
@@ -1151,7 +1302,12 @@ export interface AlertContent {
   amountLabel?: string
   message?: string
   platform?: string
+  /** The name of the destination the event came from. */
+  destination?: string
 }
+
+/** A value to fill in, written either way: `{name}` or `$name`. */
+const ALERT_TOKEN = /\{(\w+)\}|\$([a-z]+)/gi
 
 /**
  * Writes an alert from its template. A line whose tokens all came up empty is
@@ -1168,7 +1324,8 @@ export function formatAlert(
     detail: event.detail,
     amount: event.amountLabel ?? '',
     message: message.length > 70 ? `${message.slice(0, 67)}...` : message,
-    platform: event.platform ?? ''
+    platform: event.platform ?? '',
+    destination: event.destination ?? event.platform ?? ''
   }
   const lines: string[] = []
   const runs: AlertRun[][] = []
@@ -1177,8 +1334,8 @@ export function formatAlert(
     // The same line as runs: what was typed, and each value that was filled in.
     const parts: AlertRun[] = []
     let last = 0
-    for (const match of raw.matchAll(/\{(\w+)\}/g)) {
-      const token = match[1].toLowerCase()
+    for (const match of raw.matchAll(ALERT_TOKEN)) {
+      const token = (match[1] ?? match[2]).toLowerCase()
       if (!(token in values)) continue
       parts.push({ text: raw.slice(last, match.index) })
       parts.push({ text: values[token], token })
@@ -1187,7 +1344,7 @@ export function formatAlert(
     parts.push({ text: raw.slice(last) })
     const tidy = tidyRuns(parts)
     if (!tidy.length) continue
-    if (/\{name\}/i.test(raw)) accent.push(lines.length)
+    if (/\{name\}|\$name\b/i.test(raw)) accent.push(lines.length)
     lines.push(tidy.map((r) => r.text).join(''))
     runs.push(tidy)
   }
@@ -1505,6 +1662,18 @@ export function addSource(studio: StudioConfig, sceneId: string, source: SceneSo
         )
       }
     ]
+  }))
+}
+
+/** Patches several sources of a scene at once, each with its own change. */
+export function patchSources(
+  studio: StudioConfig,
+  sceneId: string,
+  changes: Record<string, Partial<SceneSource>>
+): StudioConfig {
+  return mapScene(studio, sceneId, (scene) => ({
+    ...scene,
+    sources: scene.sources.map((s) => (changes[s.id] ? { ...s, ...changes[s.id], id: s.id } : s))
   }))
 }
 
@@ -2183,6 +2352,7 @@ export function rescaleStudio(studio: StudioConfig, width: number, height: numbe
     width,
     height,
     scenes: rescale(studio.scenes),
+    collections: studio.collections.map((c) => ({ ...c, scenes: rescale(c.scenes) })),
     draft: studio.draft ? { ...studio.draft, scenes: rescale(studio.draft.scenes) } : null
   }
 }

@@ -3,6 +3,7 @@ import {
   BrowserWindow,
   desktopCapturer,
   dialog,
+  globalShortcut,
   ipcMain,
   net,
   protocol,
@@ -11,6 +12,7 @@ import {
   shell
 } from 'electron'
 import { randomUUID } from 'crypto'
+import fs from 'fs'
 import path from 'path'
 import type {
   ActivityEvent,
@@ -26,7 +28,10 @@ import type {
   StreamInfoResult
 } from '@shared/types'
 import { supportsStreamInfo } from '@shared/types'
-import type { BrowserSourceOptions, CaptureSource, StudioConfig } from '@shared/studio'
+import type { BrowserInput, BrowserSourceOptions, CaptureSource, DisplayInfo, StudioConfig } from '@shared/studio'
+import { Recorder } from './recorder'
+import type { RecorderSetup } from './recorder'
+import type { RecordingState } from '@shared/recording'
 import {
   addPlatform,
   getConfig,
@@ -91,6 +96,9 @@ let outputCapture: OutputCapture
 let gameDetector: GameDetector
 let account: Account
 let vault: Vault
+let recorder: Recorder
+/** True while the settings dialog is listening for a key, so pressing it there does not fire it. */
+let hotkeysSuspended = false
 /** True from the moment the studio is asked to encode until it is told to stop. */
 let feedWanted = false
 /**
@@ -139,6 +147,7 @@ function snapshot(): Snapshot {
     viewers: viewers.getCounts(),
     auth: auth.getStatus(),
     studio: { encoding: feed.running },
+    recording: recordingState(),
     broadcasting: relays.isAnyLive(),
     sessionStartedAt
   }
@@ -177,7 +186,25 @@ function createWindow(): void {
   mainWindow.on('maximize', () => send('window-state', { maximized: true }))
   mainWindow.on('unmaximize', () => send('window-state', { maximized: false }))
 
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+  mainWindow.webContents.setWindowOpenHandler(({ url, frameName }) => {
+    // A projector is a blank window the studio fills with its own picture:
+    // named "projector:<display id>" for a monitor, or "projector:window".
+    const projector = /^projector:(\w+):/.exec(frameName)
+    if (url === 'about:blank' && projector) {
+      const display = screen.getAllDisplays().find((d) => String(d.id) === projector[1])
+      const shared = {
+        backgroundColor: '#000000',
+        autoHideMenuBar: true,
+        title: 'Hydracast projector',
+        webPreferences: { backgroundThrottling: false, contextIsolation: true, nodeIntegration: false }
+      }
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: display
+          ? { ...shared, ...display.bounds, frame: false, fullscreen: true }
+          : { ...shared, width: 960, height: 540, minWidth: 320, minHeight: 180 }
+      }
+    }
     void shell.openExternal(url)
     return { action: 'deny' }
   })
@@ -311,6 +338,15 @@ async function bootServices(): Promise<void> {
     })()
   })
   if (account.signedIn) setTimeout(() => account.queueStudio(getConfig().studio), 10_000)
+
+  recorder = new Recorder(path.join(app.getPath('temp'), 'hydracast'))
+  recorder.on('log', (level: LogEntry['level'], message: string) => log(level, 'record', message))
+  recorder.on('change', () => {
+    // An output that has stopped may have been the last thing needing the stream.
+    releaseIdleFeed()
+    send('snapshot', snapshot())
+  })
+  recorder.on('saved', (file: string, kind: 'recording' | 'replay') => send('recording-saved', file, kind))
 
   gameWatcher = new FullscreenWatcher()
   gameWatcher.on('log', (level: LogEntry['level'], message: string) => log(level, 'studio', message))
@@ -523,9 +559,126 @@ async function bringStudioOnline(): Promise<void> {
   }
 }
 
-/** Stops the studio encoding once no destination wants its output. */
+/** Stops the studio encoding once no destination, recording or replay buffer wants its output. */
 function releaseIdleFeed(): void {
-  if (feedWanted && !feedStarting && !relays.isAnyLive()) void stopStudioFeed()
+  if (feedWanted && !feedStarting && !relays.isAnyLive() && !recorder.busy) void stopStudioFeed()
+}
+
+/* ------------------------------------------------- recording and replay ---*/
+
+function recorderSetup(): RecorderSetup {
+  const { settings } = getConfig()
+  return {
+    ffmpeg: resolveFfmpeg(settings),
+    sourceUrl: ingest.localSourceUrl,
+    folder: settings.recording.folder.trim() || path.join(app.getPath('videos'), 'Hydracast'),
+    format: settings.recording.format,
+    replaySeconds: settings.recording.replaySeconds
+  }
+}
+
+/**
+ * Makes sure there is a stream to record. The studio is started for it; with
+ * Streamlabs or OBS as the source there is nothing to start, only to wait for.
+ */
+async function streamForOutput(what: string): Promise<boolean> {
+  if (getConfig().studio.enabled) {
+    feedFailures = 0
+    await startStudioFeed()
+    if (!(await waitForPublish(15000))) {
+      log('warn', 'record', `The studio is slow to start - ${what} begins once it does`)
+    }
+    return true
+  }
+  if (ingest.getState().publishing) return true
+  log('warn', 'record', `${what} needs a picture, and nothing is publishing to Hydracast yet`)
+  return false
+}
+
+/**
+ * Asked for but not yet running: the studio takes a moment to come up, and a
+ * stop pressed in that moment has to win over the start still in flight.
+ */
+const outputWanted = { record: false, replay: false }
+
+/** The outputs as the window should show them: on from the moment they are asked for. */
+function recordingState(): RecordingState {
+  const state = recorder.state
+  return {
+    ...state,
+    recording: state.recording || outputWanted.record,
+    replayActive: state.replayActive || outputWanted.replay
+  }
+}
+
+async function startOutput(which: 'record' | 'replay'): Promise<void> {
+  const running = which === 'record' ? recorder.state.recording : recorder.state.replayActive
+  if (running || outputWanted[which]) return
+  outputWanted[which] = true
+  send('snapshot', snapshot())
+  await holdingFeed(async () => {
+    const ready = await streamForOutput(which === 'record' ? 'recording' : 'the replay buffer')
+    if (ready && outputWanted[which]) {
+      if (which === 'record') recorder.startRecording(recorderSetup())
+      else recorder.startReplay(recorderSetup())
+    }
+    outputWanted[which] = false
+  })
+  send('snapshot', snapshot())
+}
+
+async function stopOutput(which: 'record' | 'replay'): Promise<void> {
+  outputWanted[which] = false
+  if (which === 'record') await recorder.stopRecording()
+  else await recorder.stopReplay()
+  releaseIdleFeed()
+  send('snapshot', snapshot())
+}
+
+const startRecording = (): Promise<void> => startOutput('record')
+const startReplay = (): Promise<void> => startOutput('replay')
+
+/* --------------------------------------------------------------- hotkeys ---*/
+
+/** What a hotkey does. Anything about scenes or the mixer is the window's to do. */
+function runHotkey(action: string): void {
+  switch (action) {
+    case 'live':
+      if (relays.isAnyLive()) void stopBroadcast()
+      else void holdingFeed(startBroadcast)
+      return
+    case 'record':
+      if (recordingState().recording) void stopOutput('record')
+      else void startRecording()
+      return
+    case 'replay':
+      if (recordingState().replayActive) void stopOutput('replay')
+      else void startReplay()
+      return
+    case 'save-replay':
+      void recorder.saveReplay()
+      return
+    default:
+      send('hotkey', action)
+  }
+}
+
+/** Takes the keys in Settings as global shortcuts, replacing whatever was taken before. */
+function registerHotkeys(): void {
+  globalShortcut.unregisterAll()
+  if (hotkeysSuspended) return
+  const taken = new Set<string>()
+  for (const [action, accelerator] of Object.entries(getConfig().settings.hotkeys)) {
+    if (taken.has(accelerator)) continue
+    taken.add(accelerator)
+    try {
+      if (!globalShortcut.register(accelerator, () => runHotkey(action))) {
+        log('warn', 'hotkeys', `${accelerator} is in use by another program, so it will not work here`)
+      }
+    } catch {
+      log('warn', 'hotkeys', `${accelerator} is not a key Windows can register`)
+    }
+  }
 }
 
 /**
@@ -578,11 +731,17 @@ async function startBroadcast(): Promise<void> {
   sessionStartedAt = Date.now()
   log('info', 'relay', `Going live to ${enabled.length} destination(s)`)
   await relays.startAll(config.platforms)
+  if (config.settings.recording.recordWithStream) recorder.startRecording(recorderSetup())
+  if (config.settings.recording.replayWithStream) recorder.startReplay(recorderSetup())
 }
 
 async function stopBroadcast(): Promise<void> {
   await relays.stopAll()
-  await stopStudioFeed()
+  // What was started with the stream ends with it; what was started by hand carries on.
+  const { recording } = getConfig().settings
+  if (recording.recordWithStream) await recorder.stopRecording()
+  if (recording.replayWithStream) await recorder.stopReplay()
+  if (!recorder.busy) await stopStudioFeed()
   sessionStartedAt = null
   log('info', 'relay', 'Broadcast stopped')
 }
@@ -603,6 +762,7 @@ function registerIpc(): void {
     chat.sync(saved.platforms)
     applyStudioChange(previous.studio, saved.studio)
     gameDetector.sync()
+    registerHotkeys()
 
     const portsChanged =
       previous.settings.rtmpPort !== saved.settings.rtmpPort ||
@@ -1015,6 +1175,53 @@ function registerIpc(): void {
   })
   ipcMain.on('studio:browser-close', (_e, key: string) => browserSources.close(key))
   ipcMain.on('studio:browser-reload', (_e, key: string) => browserSources.reload(key))
+  ipcMain.on('studio:browser-input', (_e, key: string, event: BrowserInput) => {
+    if (typeof key === 'string' && event && typeof event === 'object') browserSources.input(key, event)
+  })
+
+  /* ----------------------------------------- recording, replay, hotkeys ---*/
+
+  ipcMain.handle('recording:start', () => startRecording())
+  ipcMain.handle('recording:stop', () => stopOutput('record'))
+  ipcMain.handle('replay:start', () => startReplay())
+  ipcMain.handle('replay:stop', () => stopOutput('replay'))
+  ipcMain.handle('replay:save', () => recorder.saveReplay())
+  ipcMain.handle('recording:folder', () => recorderSetup().folder)
+  ipcMain.handle('recording:pick-folder', async () => {
+    const result = await dialog.showOpenDialog({
+      title: 'Where recordings are saved',
+      defaultPath: recorderSetup().folder,
+      properties: ['openDirectory', 'createDirectory']
+    })
+    return result.canceled ? null : result.filePaths[0]
+  })
+  ipcMain.on('recording:reveal', (_e, file?: string) => {
+    // Only ever a file this app wrote, or the folder it writes to.
+    const folder = recorderSetup().folder
+    if (typeof file === 'string' && path.resolve(file).startsWith(path.resolve(folder)) && fs.existsSync(file)) {
+      shell.showItemInFolder(file)
+      return
+    }
+    fs.mkdirSync(folder, { recursive: true })
+    void shell.openPath(folder)
+  })
+  ipcMain.on('hotkeys:suspend', (_e, suspended: boolean) => {
+    hotkeysSuspended = !!suspended
+    registerHotkeys()
+  })
+  ipcMain.handle(
+    'system:displays',
+    (): DisplayInfo[] => {
+      const primary = screen.getPrimaryDisplay().id
+      return screen.getAllDisplays().map((d, i) => ({
+        id: d.id,
+        label: d.label || `Display ${i + 1}`,
+        width: Math.round(d.size.width * d.scaleFactor),
+        height: Math.round(d.size.height * d.scaleFactor),
+        primary: d.id === primary
+      }))
+    }
+  )
   ipcMain.on('studio:browser-mute', (_e, key: string, muted: boolean) =>
     browserSources.setMuted(key, muted)
   )
@@ -1156,6 +1363,7 @@ if (!gotLock) {
     registerIpc()
     createWindow()
     await bootServices()
+    registerHotkeys()
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow()
@@ -1178,6 +1386,8 @@ app.on('before-quit', async () => {
   gameWatcher?.stop()
   gameDetector?.stop()
   account?.dispose()
+  globalShortcut.unregisterAll()
+  recorder?.dispose()
   outputCapture?.stop()
   await ingest?.stop()
 })

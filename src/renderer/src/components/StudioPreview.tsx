@@ -18,7 +18,7 @@ import {
   hugsItsContent,
   isDraftDirty,
   paintedSources,
-  patchSource,
+  patchSources,
   RESIZE_HANDLES,
   resizeBox,
   rotationTo,
@@ -33,8 +33,12 @@ import type { MenuState } from './ContextMenu'
 
 interface Props {
   studio: StudioConfig
+  /** The source selected last, which is the one the handles belong to. */
   selectedId: string | null
-  onSelect: (id: string | null) => void
+  /** Every selected source. */
+  selectedIds: string[]
+  onSelect: (id: string | null, add?: boolean) => void
+  onSelectAll: (ids: string[]) => void
   onChange: (next: StudioConfig) => void
   onAdd: () => void
   onEdit: (id: string) => void
@@ -61,7 +65,9 @@ const SNAP_PX = 8
 export default function StudioPreview({
   studio,
   selectedId,
+  selectedIds,
   onSelect,
+  onSelectAll,
   onChange,
   onAdd,
   onEdit,
@@ -132,6 +138,8 @@ export default function StudioPreview({
   )
   const scale = fit.width / studio.width || 1
   const selected = sources.find((s) => s.id === selectedId && s.visible) ?? null
+  const chosen = sources.filter((s) => selectedIds.includes(s.id) && s.visible)
+  const several = chosen.length > 1
 
   const toCanvas = (clientX: number, clientY: number): { x: number; y: number } => {
     const rect = stageRef.current!.getBoundingClientRect()
@@ -142,7 +150,10 @@ export default function StudioPreview({
   const actions: SourceActions = {
     view,
     edit,
+    selection: selectedIds,
     select: onSelect,
+    selectAll: onSelectAll,
+    drafting: studioMode,
     open: onTool,
     rename: onRename,
     add: onAdd,
@@ -158,18 +169,12 @@ export default function StudioPreview({
 
   /** Follows the pointer until it is released, applying each change it makes. */
   const track = (
-    compute: (ev: PointerEvent) => Partial<SceneSource>,
-    sourceId: string,
+    compute: (ev: PointerEvent) => Record<string, Partial<SceneSource>>,
     done?: () => void
   ): void => {
     const onMove = (ev: PointerEvent): void => {
       const current = editedStudio(studioRef.current)
-      onChange(
-        commitEdit(
-          studioRef.current,
-          patchSource(current, current.activeSceneId, sourceId, compute(ev))
-        )
-      )
+      onChange(commitEdit(studioRef.current, patchSources(current, current.activeSceneId, compute(ev))))
     }
     const onUp = (): void => {
       window.removeEventListener('pointermove', onMove)
@@ -185,23 +190,39 @@ export default function StudioPreview({
     stageRef.current?.focus()
     const point = toCanvas(e.clientX, e.clientY)
     const hit = hitTest(scene, point.x, point.y)
-    onSelect(hit?.id ?? null)
-    if (!hit) return
+    // Shift or Ctrl adds to the selection, or takes away from it, without moving anything.
+    if (e.shiftKey || e.ctrlKey) {
+      if (hit) onSelect(hit.id, true)
+      return
+    }
+    if (!hit) {
+      onSelect(null)
+      return
+    }
+    // Dragging one of several selected sources moves them all; dragging
+    // anything else selects it alone.
+    const together = several && chosen.some((s) => s.id === hit.id) ? chosen.filter((s) => !s.locked) : [hit]
+    if (together.length === 1) onSelect(hit.id)
 
     const start: Box = { x: hit.x, y: hit.y, width: hit.width, height: hit.height }
+    const starts = together.map((s) => ({ id: s.id, x: s.x, y: s.y }))
     track((ev) => {
       const now = toCanvas(ev.clientX, ev.clientY)
       const moved = { ...start, x: start.x + now.x - point.x, y: start.y + now.y - point.y }
       const current = editedStudio(studioRef.current)
-      // Ctrl is the usual "let me place this freely" modifier.
-      return whole(
+      // Ctrl is the usual "let me place this freely" modifier. The source under
+      // the pointer is the one that snaps; the rest keep their place beside it.
+      const placed = whole(
         ev.ctrlKey ? moved : snapMove(moved, current.width, current.height, SNAP_PX / scale)
       )
-    }, hit.id)
+      const dx = placed.x - start.x
+      const dy = placed.y - start.y
+      return Object.fromEntries(starts.map((s) => [s.id, { x: Math.round(s.x + dx), y: Math.round(s.y + dy) }]))
+    })
   }
 
   const startResize = (handle: ResizeHandle) => (e: ReactPointerEvent) => {
-    if (e.button !== 0 || !selected) return
+    if (e.button !== 0 || !selected || several) return
     e.stopPropagation()
     e.preventDefault()
     stageRef.current?.focus()
@@ -216,9 +237,8 @@ export default function StudioPreview({
         (ev) => {
           const now = toCanvas(ev.clientX, ev.clientY)
           const next = cropBox(start, handle, now.x, now.y)
-          return { ...next, ...whole(next) }
+          return { [start.id]: { ...next, ...whole(next) } }
         },
-        start.id,
         () => setCropping(false)
       )
       return
@@ -234,8 +254,8 @@ export default function StudioPreview({
       const box = whole(resizeBox(start, handle, now.x, now.y, keepAspect, rotation))
       // Pulling one edge of a picture, or a corner with Shift, changes its
       // shape, which only a stretched source can take.
-      return shaped && (!corner || !keepAspect) ? { ...box, stretch: true } : box
-    }, start.id)
+      return { [start.id]: shaped && (!corner || !keepAspect) ? { ...box, stretch: true } : box }
+    })
   }
 
   const startRotate = (e: ReactPointerEvent): void => {
@@ -246,8 +266,8 @@ export default function StudioPreview({
     const start = selected
     track((ev) => {
       const now = toCanvas(ev.clientX, ev.clientY)
-      return { rotation: rotationTo(start, now.x, now.y, ev.shiftKey) }
-    }, start.id)
+      return { [start.id]: { rotation: rotationTo(start, now.x, now.y, ev.shiftKey) } }
+    })
   }
 
   const onKeyDown = (e: ReactKeyboardEvent): void => {
@@ -255,6 +275,11 @@ export default function StudioPreview({
     if (e.ctrlKey && !e.shiftKey && !e.altKey && key === 'v') {
       e.preventDefault()
       pasteSource(actions, selected)
+      return
+    }
+    if (e.ctrlKey && !e.shiftKey && !e.altKey && key === 'a') {
+      e.preventDefault()
+      onSelectAll(sources.filter((s) => s.visible && !s.locked).map((s) => s.id))
       return
     }
     if (!selected) return
@@ -295,13 +320,15 @@ export default function StudioPreview({
       ArrowDown: [0, step]
     }
     const move = delta[e.key]
-    if (!move || selected.locked) return
+    const movable = (several ? chosen : [selected]).filter((s) => !s.locked)
+    if (!move || !movable.length) return
     e.preventDefault()
     edit(
-      patchSource(view, view.activeSceneId, selected.id, {
-        x: selected.x + move[0],
-        y: selected.y + move[1]
-      })
+      patchSources(
+        view,
+        view.activeSceneId,
+        Object.fromEntries(movable.map((s) => [s.id, { x: s.x + move[0], y: s.y + move[1] }]))
+      )
     )
   }
 
@@ -334,14 +361,17 @@ export default function StudioPreview({
           e.preventDefault()
           stageRef.current?.focus()
           const point = toCanvas(e.clientX, e.clientY)
-          // Right-clicking inside the selection keeps it, even where another
-          // source lies on top; anywhere else picks what is under the pointer.
+          // What is under the pointer, front-most first. Right-clicking one of
+          // several selected sources keeps them all selected; anything else is
+          // selected by itself.
           const hit = hitTest(scene, point.x, point.y)
-          const kept =
-            selected && hitTest({ ...scene, sources: [selected] }, point.x, point.y) ? selected : null
-          const target = kept ?? hit
-          onSelect(target?.id ?? null)
-          setMenu({ x: e.clientX, y: e.clientY, items: sourceMenu(actions, target) })
+          const kept = several && !!hit && chosen.some((s) => s.id === hit.id)
+          if (!kept) onSelect(hit?.id ?? null)
+          setMenu({
+            x: e.clientX,
+            y: e.clientY,
+            items: sourceMenu(kept ? actions : { ...actions, selection: hit ? [hit.id] : [] }, hit)
+          })
         }}
       >
         {waiting.map((s) => {
@@ -356,12 +386,19 @@ export default function StudioPreview({
           )
         })}
 
+        {several &&
+          chosen
+            .filter((s) => s.id !== selected?.id)
+            .map((s) => (
+              <div key={s.id} className={`studio-selection ${s.locked ? 'locked' : ''}`} style={place(s)} />
+            ))}
+
         {selected && (
           <div
             className={`studio-selection ${selected.locked ? 'locked' : ''} ${cropping ? 'cropping' : ''}`}
             style={place(selected)}
           >
-            {!selected.locked && (
+            {!selected.locked && !several && (
               <>
                 {RESIZE_HANDLES.map((h) => (
                   <span

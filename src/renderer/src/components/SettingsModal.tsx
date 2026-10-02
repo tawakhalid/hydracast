@@ -19,6 +19,7 @@ import {
 } from '@shared/types'
 import type { StudioConfig } from '@shared/studio'
 import { CANVAS_PRESETS, rescaleStudio } from '@shared/studio'
+import OutputSettings from './OutputSettings'
 import StreamInfoCard from './StreamInfoCard'
 import StreamInfoModal from './StreamInfoModal'
 import {
@@ -55,7 +56,7 @@ interface Props {
   onRefreshKey: (platformId: string) => void
 }
 
-type Tab = 'destinations' | 'chat' | 'app'
+type Tab = 'destinations' | 'chat' | 'outputs' | 'app'
 
 function Check({
   checked,
@@ -237,6 +238,7 @@ export default function SettingsModal({
             [
               ['destinations', 'Destinations'],
               ['chat', 'Chat & viewers'],
+              ['outputs', 'Recording & hotkeys'],
               ['app', 'Application']
             ] as [Tab, string][]
           ).map(([id, label]) => (
@@ -246,7 +248,9 @@ export default function SettingsModal({
               onClick={() => setTab(id)}
             >
               {label}
-              {tab === id && <motion.span className="tab-underline" layoutId="tab-underline" />}
+              {/* A plain element: as a shared-layout one it could leave the dialog
+                  stuck, invisible and over everything, when closed after a tab change. */}
+              {tab === id && <span className="tab-underline" />}
             </button>
           ))}
         </div>
@@ -904,6 +908,8 @@ export default function SettingsModal({
               ))}
             </>
           )}
+
+          {tab === 'outputs' && <OutputSettings config={draft} onSettings={patchSettings} />}
 
           {tab === 'app' && (
             <>

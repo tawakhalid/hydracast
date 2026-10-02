@@ -69,6 +69,14 @@ import {
   rotationTo,
   transformSource
 } from '../src/shared/studio'
+import {
+  addCollection,
+  collectionList,
+  patchSources,
+  removeCollection,
+  renameCollection,
+  switchCollection
+} from '../src/shared/studio'
 import { cssFilter, ensureFilters, filterOf, maskRadius, newFilter, scrollOffset } from '../src/shared/filters'
 
 let failures = 0
@@ -925,6 +933,49 @@ check('an asset name is reduced to a file name', hostile.assets.a1.name === 'evi
   const landed = installPack(base(), strange, Object.fromEntries(Object.keys(built.files).map((k) => [k, `D:\\packs\\${k}`])), () => `i${++counter}`, false).scenes[1].sources[0]
   check('an installed event points at the files the pack brought', landed.variants!.raid!.soundPath!.startsWith('D:\\packs\\'))
   check('and never at a file on the installer\'s disk', landed.variants!.raid!.path === '')
+}
+
+// ---- scene collections, selections, and where an alert came from ----------------
+{
+  let n = 0
+  const id = (): string => `c${++n}`
+  let studio = addSource(base(), sceneId, source('a'))
+  check('a studio starts with one collection holding its scenes', collectionList(studio).length === 1 && studio.collections.length === 0)
+
+  const added = addCollection(studio, 'IRL', id)
+  check('a new collection is switched to and starts with one empty scene', added.collection.name === 'IRL' && added.scenes.length === 1 && added.scenes[0].sources.length === 0)
+  check('the scenes that were in use are shelved, not lost', added.collections.length === 1 && added.collections[0].scenes[0].sources[0].id === 'a')
+  const back = switchCollection(added, added.collections[0].id)
+  check('switching back restores them', back.scenes[0].sources[0].id === 'a' && back.collection.id === studio.collection.id && back.collections[0].name === 'IRL')
+  check('switching to a collection that is not there changes nothing', switchCollection(studio, 'nope') === studio)
+
+  const drafting = switchCollection(resetDraft(added), added.collections[0].id)
+  check('in studio mode the draft follows the collection', drafting.draft !== null && drafting.draft.scenes === drafting.scenes)
+
+  const copied = addCollection(studio, 'Copy', id, true)
+  check('a duplicated collection has the same scenes under ids of its own', copied.scenes[0].sources.length === 1 && copied.scenes[0].sources[0].id !== 'a' && copied.scenes[0].id !== sceneId)
+  check('collection names are kept apart', addCollection(added, 'IRL', id).collection.name === 'IRL 2')
+  check('renaming keeps clear of the other names', renameCollection(added, studio.collection.name).collection.name === `${studio.collection.name} 2`)
+
+  const removed = removeCollection(added)
+  check('removing a collection switches to another', removed.collection.id === studio.collection.id && removed.collections.length === 0)
+  check('the last collection cannot be removed', removeCollection(studio) === studio)
+
+  const loaded = ensureStudio({ ...added, collections: [...added.collections, added.collections[0], { id: 'x', name: '', scenes: [] } as never] }, true)
+  check('a collection saved twice is loaded once, and an empty one gets a scene', loaded.collections.length === 2 && loaded.collections[1].scenes.length === 1)
+  check('a studio saved before collections existed gets one', ensureStudio({ scenes: studio.scenes }, true).collection.name === 'Scenes')
+  check('changing the canvas carries shelved scenes along too', rescaleStudio({ ...added, collections: [{ ...added.collections[0], scenes: [{ id: 'q', name: 'q', sources: [source('z', { width: 1920, height: 1080 })] }] }] }, 960, 540).collections[0].scenes[0].sources[0].width === 960)
+
+  const two = addSource(studio, sceneId, source('b', { x: 50 }))
+  const moved = patchSources(two, sceneId, { a: { x: 10 }, b: { x: 60 }, ghost: { x: 1 } })
+  check('several sources can be changed at once, each its own way', activeScene(moved).sources.map((s) => s.x).join() === '10,60')
+
+  const cheer = { actor: 'Ada', detail: 'cheered', amountLabel: '500 bits', platform: 'Twitch', destination: 'Main channel' }
+  check('an alert can say which destination it came from', formatAlert('{name} on {destination}', cheer).text === 'Ada on Main channel')
+  check('with no name for the destination it says the platform', formatAlert('{destination}', { ...cheer, destination: undefined }).text === 'Twitch')
+  check('values can be written with a dollar sign too', formatAlert('$name cheered $amount on $destination', cheer).text === 'Ada cheered 500 bits on Main channel')
+  check('a dollar amount that is not a value is left alone', formatAlert('$name tipped $5 and $cash', cheer).text === 'Ada tipped $5 and $cash')
+  check('the name is still found for its colour when written that way', formatAlert('$name', cheer).lines[0][0].token === 'name')
 }
 
 console.log(failures ? `\n${failures} FAILED` : '\nALL CHECKS PASSED')

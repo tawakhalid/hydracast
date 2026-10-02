@@ -1,5 +1,5 @@
 import { BrowserWindow, session } from 'electron'
-import type { BrowserFrame, BrowserSourceOptions } from '@shared/studio'
+import type { BrowserFrame, BrowserInput, BrowserSourceOptions } from '@shared/studio'
 
 const PARTITION = 'browser-source'
 
@@ -21,7 +21,13 @@ export class BrowserSources {
   ) {}
 
   open(key: string, options: BrowserSourceOptions): void {
-    if (this.pages.has(key)) return
+    const open = this.pages.get(key)
+    if (open) {
+      // Asked for again by a window that has just reloaded: it has none of the
+      // page's pixels, and a page that is not changing would never send any.
+      if (!open.isDestroyed()) open.webContents.invalidate()
+      return
+    }
     const width = Math.round(options.width)
     const height = Math.round(options.height)
 
@@ -104,6 +110,50 @@ export class BrowserSources {
 
   setMuted(key: string, muted: boolean): void {
     this.pages.get(key)?.webContents.setAudioMuted(muted)
+  }
+
+  /**
+   * Passes a click, a scroll or a key press on to a page, for interacting with
+   * one that needs it - logging in to an overlay, pressing play. Only the
+   * fields an input event has are read; nothing else reaches the page.
+   */
+  input(key: string, event: BrowserInput): void {
+    const contents = this.pages.get(key)?.webContents
+    if (!contents || contents.isDestroyed()) return
+    const modifiers = (Array.isArray(event.modifiers) ? event.modifiers : []).filter((m) =>
+      ['shift', 'control', 'alt', 'meta'].includes(m)
+    ) as ('shift' | 'control' | 'alt' | 'meta')[]
+    const n = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : 0)
+    switch (event.type) {
+      case 'mouseDown':
+      case 'mouseUp':
+      case 'mouseMove':
+        contents.sendInputEvent({
+          type: event.type,
+          x: n(event.x),
+          y: n(event.y),
+          button: event.button === 'right' ? 'right' : event.button === 'middle' ? 'middle' : 'left',
+          clickCount: Math.min(3, Math.max(0, n(event.clickCount))),
+          modifiers
+        })
+        break
+      case 'mouseWheel':
+        contents.sendInputEvent({
+          type: 'mouseWheel',
+          x: n(event.x),
+          y: n(event.y),
+          deltaX: n(event.deltaX),
+          deltaY: n(event.deltaY),
+          modifiers
+        })
+        break
+      case 'keyDown':
+      case 'keyUp':
+      case 'char':
+        if (typeof event.keyCode !== 'string' || !event.keyCode || event.keyCode.length > 24) return
+        contents.sendInputEvent({ type: event.type, keyCode: event.keyCode, modifiers })
+        break
+    }
   }
 
   reload(key: string): void {

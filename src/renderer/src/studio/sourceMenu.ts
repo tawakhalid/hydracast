@@ -2,13 +2,13 @@ import type { Scene, SceneSource, StudioConfig, TransformAction } from '@shared/
 import {
   BLEND_MODES,
   dropSource,
-  duplicateSource,
   isVisual,
   moveSource,
   orderSource,
   addSource,
   pasteSources,
   patchSource,
+  patchSources,
   removeSource,
   reorderSource,
   activeScene,
@@ -18,9 +18,10 @@ import {
 import type { MenuEntry } from '../components/ContextMenu'
 import { clipboard } from './clipboard'
 import { compositor } from './compositor'
+import { knownDisplays, openProjector, refreshDisplays } from './projector'
 
 /** The dialogs a source can be opened in. */
-export type SourceTool = 'properties' | 'transform' | 'filters'
+export type SourceTool = 'properties' | 'transform' | 'filters' | 'interact'
 
 /** Undo and redo, as whoever keeps the history offers them. */
 export interface EditHistory {
@@ -35,25 +36,48 @@ export interface SourceActions {
   view: StudioConfig
   /** Applies an edit of `view`. */
   edit: (next: StudioConfig) => void
-  select: (id: string | null) => void
+  /** Every selected source, the one selected last at the end. */
+  selection: string[]
+  /** Selects one source, or with `add` toggles it in the selection. */
+  select: (id: string | null, add?: boolean) => void
+  selectAll: (ids: string[]) => void
   open: (tool: SourceTool, id: string) => void
   /** Starts renaming a source in the list. */
   rename: (id: string) => void
   add: () => void
   history: EditHistory
+  /** True in studio mode, where there is a preview apart from what is on air. */
+  drafting: boolean
 }
 
 const newId = (): string => crypto.randomUUID()
 
-/** Applies one of the Transform commands to a source. */
+/**
+ * What a command applies to: every selected source when the one it was asked
+ * of is among several selected, otherwise that one alone.
+ */
+export function targets(actions: SourceActions, source: SceneSource): SceneSource[] {
+  const scene = activeScene(actions.view)
+  if (actions.selection.length < 2 || !actions.selection.includes(source.id)) return [source]
+  return scene.sources.filter((s) => actions.selection.includes(s.id))
+}
+
+/** Applies one of the Transform commands to a source, or to all that are selected. */
 export function transform(actions: SourceActions, source: SceneSource, action: TransformAction): void {
   const { view } = actions
-  const change = transformSource(source, action, view.width, view.height, compositor.fullSize(source))
-  actions.edit(patchSource(view, activeScene(view).id, source.id, change))
+  const changes: Record<string, Partial<SceneSource>> = {}
+  for (const s of targets(actions, source)) {
+    if (!isVisual(s.kind)) continue
+    changes[s.id] = transformSource(s, action, view.width, view.height, compositor.fullSize(s))
+  }
+  actions.edit(patchSources(view, activeScene(view).id, changes))
 }
 
 export function copySource(actions: SourceActions, source: SceneSource): void {
-  clipboard.copySource(activeScene(actions.view), source.id)
+  clipboard.copySources(
+    activeScene(actions.view),
+    targets(actions, source).map((s) => s.id)
+  )
 }
 
 /** Pastes what was copied in front of `over`, or in front of everything. */
@@ -65,24 +89,50 @@ export function pasteSource(actions: SourceActions, over: SceneSource | null = n
   const before = new Set(scene.sources.map((s) => s.id))
   const next = pasteSources(view, scene.id, copied, newId, over?.id ?? null, over?.groupId ?? null)
   actions.edit(next)
-  const added = activeScene(next).sources.filter((s) => !before.has(s.id))
-  actions.select(added[added.length - 1]?.id ?? null)
+  const added = activeScene(next).sources.filter((s) => !before.has(s.id) && !s.groupId)
+  actions.selectAll(added.map((s) => s.id))
 }
 
+/** Copies each target in place: every copy sits directly in front of its original. */
 export function duplicate(actions: SourceActions, source: SceneSource): void {
-  const { view } = actions
-  const result = duplicateSource(view, activeScene(view).id, source.id, newId)
-  actions.edit(result.studio)
-  if (result.id) actions.select(result.id)
+  const scene = activeScene(actions.view)
+  let next = actions.view
+  const made: string[] = []
+  const all = targets(actions, source)
+  for (const s of all) {
+    // Inside a folder that is being duplicated too, the folder's copy brings it.
+    if (s.groupId && all.some((t) => t.id === s.groupId)) continue
+    const before = new Set(activeScene(next).sources.map((x) => x.id))
+    next = pasteSources(next, scene.id, copyOf(scene, s.id), newId, s.id, s.groupId ?? null)
+    const added = activeScene(next).sources.filter((x) => !before.has(x.id))
+    // The copy of the source itself, rather than of something in its folder.
+    const top = added.find((x) => !x.groupId || before.has(x.groupId)) ?? added[0]
+    if (top) made.push(top.id)
+  }
+  actions.edit(next)
+  if (made.length) actions.selectAll(made)
+}
+
+/** A source and, for a folder, what is in it - as `pasteSources` wants them. */
+function copyOf(scene: Scene, id: string): SceneSource[] {
+  const rows = [...scene.sources].reverse()
+  const source = rows.find((s) => s.id === id)
+  if (!source) return []
+  const top = { ...source }
+  if (source.kind !== 'folder') delete top.groupId
+  return [top, ...rows.filter((s) => s.groupId === id)]
 }
 
 export function remove(actions: SourceActions, source: SceneSource): void {
   const { view } = actions
-  actions.edit(removeSource(view, activeScene(view).id, source.id))
+  const sceneId = activeScene(view).id
+  let next = view
+  for (const s of targets(actions, source)) next = removeSource(next, sceneId, s.id)
+  actions.edit(next)
   actions.select(null)
 }
 
-/** Puts a source into a new folder made where it stands. */
+/** Puts sources into a new folder made where the front-most of them stands. */
 export function groupIntoFolder(actions: SourceActions, source: SceneSource | null): void {
   const { view } = actions
   const scene = activeScene(view)
@@ -100,9 +150,12 @@ export function groupIntoFolder(actions: SourceActions, source: SceneSource | nu
     width: 16,
     height: 16
   })
-  if (source && source.kind !== 'folder') {
-    next = moveSource(next, scene.id, id, source.id, null)
-    next = dropSource(next, scene.id, source.id, id, 'into')
+  // Front-most first, so the folder lands where the front-most one is and the
+  // rest keep their order inside it.
+  const into = (source ? targets(actions, source) : []).filter((s) => s.kind !== 'folder').reverse()
+  if (into.length) {
+    next = moveSource(next, scene.id, id, into[0].id, null)
+    for (const s of [...into].reverse()) next = dropSource(next, scene.id, s.id, id, 'into')
   }
   actions.edit(next)
   actions.select(id)
@@ -111,6 +164,35 @@ export function groupIntoFolder(actions: SourceActions, source: SceneSource | nu
 const historyItems = (history: EditHistory): MenuEntry[] => [
   { label: 'Undo', shortcut: 'Ctrl+Z', disabled: !history.canUndo, onClick: history.undo },
   { label: 'Redo', shortcut: 'Ctrl+Y', disabled: !history.canRedo, onClick: history.redo }
+]
+
+/** Where a projector can go: a window, or the whole of any monitor. */
+function projectorItems(which: 'program' | 'preview'): MenuEntry[] {
+  // Read again for next time: a monitor may have been plugged in since.
+  refreshDisplays()
+  return [
+    { label: 'In a window', onClick: () => openProjector(which, null) },
+    ...knownDisplays().map((d) => ({
+      label: `Fullscreen on ${d.label}${d.primary ? ' (main)' : ''} - ${d.width}x${d.height}`,
+      onClick: () => void openProjector(which, d.id)
+    }))
+  ]
+}
+
+/** The projector entries, which every menu ends with: a backdrop leaves no empty space to click. */
+const projectorEntries = (actions: SourceActions): MenuEntry[] => [
+  { label: 'Projector - what is on air', items: projectorItems('program') },
+  ...(actions.drafting
+    ? [{ label: 'Projector - studio preview', items: projectorItems('preview') } as MenuEntry]
+    : [])
+]
+
+const transformItems = (t: (action: TransformAction) => () => void): MenuEntry[] => [
+  { label: 'Fit to screen', shortcut: 'Ctrl+F', onClick: t('fit') },
+  { label: 'Stretch to screen', shortcut: 'Ctrl+S', onClick: t('stretch') },
+  { label: 'Centre on screen', shortcut: 'Ctrl+D', onClick: t('center') },
+  { label: 'Centre horizontally', onClick: t('centerH') },
+  { label: 'Centre vertically', onClick: t('centerV') }
 ]
 
 /**
@@ -127,6 +209,51 @@ export function sourceMenu(actions: SourceActions, source: SceneSource | null): 
       { label: 'Add source...', onClick: actions.add },
       { label: 'Add folder', onClick: () => groupIntoFolder(actions, null) },
       { label: 'Paste', shortcut: 'Ctrl+V', disabled: !canPaste, onClick: () => pasteSource(actions) },
+      {
+        label: 'Select all',
+        shortcut: 'Ctrl+A',
+        disabled: scene.sources.length === 0,
+        onClick: () => actions.selectAll(scene.sources.filter((s) => !s.locked).map((s) => s.id))
+      },
+      'separator',
+      ...projectorEntries(actions),
+      'separator',
+      ...historyItems(actions.history)
+    ]
+  }
+
+  const many = targets(actions, source)
+  const t = (action: TransformAction) => (): void => transform(actions, source, action)
+  const changeAll = (patch: Partial<SceneSource>): void =>
+    actions.edit(patchSources(view, scene.id, Object.fromEntries(many.map((s) => [s.id, patch]))))
+
+  // Several selected: the commands that make sense for a group of sources.
+  if (many.length > 1) {
+    const anyVisible = many.some((s) => s.visible)
+    const anyUnlocked = many.some((s) => !s.locked)
+    return [
+      { label: `${many.length} sources selected`, disabled: true },
+      'separator',
+      {
+        label: 'Transform',
+        items: [
+          ...transformItems(t),
+          'separator',
+          { label: 'Flip horizontal', onClick: t('flipH') },
+          { label: 'Flip vertical', onClick: t('flipV') },
+          { label: 'Reset transform', shortcut: 'Ctrl+R', onClick: t('reset') }
+        ]
+      },
+      { label: 'Group into a folder', onClick: () => groupIntoFolder(actions, source) },
+      'separator',
+      { label: 'Copy', shortcut: 'Ctrl+C', onClick: () => copySource(actions, source) },
+      { label: 'Duplicate', onClick: () => duplicate(actions, source) },
+      { label: 'Remove', shortcut: 'Del', danger: true, onClick: () => remove(actions, source) },
+      'separator',
+      { label: anyVisible ? 'Hide' : 'Show', onClick: () => changeAll({ visible: !anyVisible }) },
+      { label: anyUnlocked ? 'Lock' : 'Unlock', onClick: () => changeAll({ locked: anyUnlocked }) },
+      'separator',
+      ...projectorEntries(actions),
       'separator',
       ...historyItems(actions.history)
     ]
@@ -138,7 +265,6 @@ export function sourceMenu(actions: SourceActions, source: SceneSource | null): 
   const moved = (next: StudioConfig): boolean => activeScene(next) !== scene
   const step = (delta: -1 | 1): StudioConfig => reorderSource(view, scene.id, source.id, delta)
   const far = (to: 'front' | 'back'): StudioConfig => orderSource(view, scene.id, source.id, to)
-  const t = (action: TransformAction) => (): void => transform(actions, source, action)
   const copiedFilters = clipboard.filters()
 
   const items: MenuEntry[] = []
@@ -149,11 +275,7 @@ export function sourceMenu(actions: SourceActions, source: SceneSource | null): 
         { label: 'Edit transform...', shortcut: 'Ctrl+E', onClick: () => actions.open('transform', source.id) },
         { label: 'Reset transform', shortcut: 'Ctrl+R', onClick: t('reset') },
         'separator',
-        { label: 'Fit to screen', shortcut: 'Ctrl+F', onClick: t('fit') },
-        { label: 'Stretch to screen', shortcut: 'Ctrl+S', onClick: t('stretch') },
-        { label: 'Centre on screen', shortcut: 'Ctrl+D', onClick: t('center') },
-        { label: 'Centre horizontally', onClick: t('centerH') },
-        { label: 'Centre vertically', onClick: t('centerV') },
+        ...transformItems(t),
         'separator',
         { label: 'Flip horizontal', checked: !!source.flipH, onClick: t('flipH') },
         { label: 'Flip vertical', checked: !!source.flipV, onClick: t('flipV') },
@@ -224,6 +346,13 @@ export function sourceMenu(actions: SourceActions, source: SceneSource | null): 
       'separator'
     )
   }
+  if (source.kind === 'browser') {
+    items.push(
+      { label: 'Interact...', onClick: () => actions.open('interact', source.id) },
+      { label: 'Refresh the page', onClick: () => compositor.refresh(source) },
+      'separator'
+    )
+  }
   items.push(
     {
       label: source.visible ? 'Hide' : 'Show',
@@ -233,6 +362,8 @@ export function sourceMenu(actions: SourceActions, source: SceneSource | null): 
       label: source.locked ? 'Unlock' : 'Lock',
       onClick: () => change({ locked: !source.locked })
     },
+    'separator',
+    ...projectorEntries(actions),
     'separator',
     ...historyItems(actions.history)
   )

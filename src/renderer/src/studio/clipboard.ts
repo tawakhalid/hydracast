@@ -11,9 +11,15 @@ let sources: SceneSource[] = []
 let filters: SourceFilter[] | null = null
 
 export const clipboard = {
-  /** Copies a source - a folder with what is in it. */
-  copySource(scene: Scene, sourceId: string): void {
-    sources = copySources(scene, sourceId, () => crypto.randomUUID())
+  /** Copies sources - a folder with what is in it - keeping their order. */
+  copySources(scene: Scene, ids: string[]): void {
+    const wanted = new Set(ids)
+    // Front-most first, as the list shows them. Something inside a folder that
+    // is itself being copied comes along with the folder, not a second time.
+    sources = [...scene.sources]
+      .reverse()
+      .filter((s) => wanted.has(s.id) && !(s.groupId && wanted.has(s.groupId)))
+      .flatMap((s) => copySources(scene, s.id, () => crypto.randomUUID()))
   },
   /** What was copied, front-most first. Empty when nothing has been. */
   sources: (): SceneSource[] => sources,

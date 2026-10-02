@@ -36,7 +36,10 @@ import {
   containRect,
   hugsContent,
   hugsItsContent,
-  patchSource
+  leaveStudioMode,
+  patchSource,
+  pushDraft,
+  resetDraft
 } from '@shared/studio'
 import { compositor } from './studio/compositor'
 import {
@@ -73,7 +76,11 @@ import PackModal from './components/PackModal'
 import TransformModal from './components/TransformModal'
 import FiltersModal from './components/FiltersModal'
 import AlertModal from './components/AlertModal'
+import InteractModal from './components/InteractModal'
+import OutputControls from './components/OutputControls'
+import { refreshDisplays } from './studio/projector'
 import type { EditHistory, SourceTool } from './studio/sourceMenu'
+import { IDLE_RECORDING } from '@shared/recording'
 import AccountModal from './components/AccountModal'
 import type { AccountState } from '@shared/site'
 import { installPack } from '@shared/pack'
@@ -118,6 +125,7 @@ const emptySnapshot: Snapshot = {
   viewers: {},
   auth: {},
   studio: { encoding: false },
+  recording: { ...IDLE_RECORDING },
   broadcasting: false,
   sessionStartedAt: null
 }
@@ -168,7 +176,16 @@ export default function App() {
   const [gameSuggestion, setGameSuggestion] = useState<GameSuggestion | null>(null)
   const [settingGame, setSettingGame] = useState(false)
   /** The source selected on the stage and in the sources list. */
-  const [selectedSource, setSelectedSource] = useState<string | null>(null)
+  const [selection, setSelection] = useState<string[]>([])
+  /** The source selected last: the one the handles and the single-source dialogs belong to. */
+  const selectedSource = selection[selection.length - 1] ?? null
+  /** Selects one source; with `add`, puts it in the selection or takes it out. */
+  const selectSource = useCallback((id: string | null, add = false) => {
+    setSelection((current) =>
+      id === null ? [] : !add ? [id] : current.includes(id) ? current.filter((x) => x !== id) : [...current, id]
+    )
+  }, [])
+  const setSelectedSource = selectSource
   /**
    * The source dialog: `target` is `'add'` or the id of the source being
    * edited. `key` is new on every open, so a dialog reopened while the last one
@@ -180,9 +197,10 @@ export default function App() {
   /** The pack dialog: exporting, or installing a pack that has been opened. */
   const [packModal, setPackModal] = useState<{ opened: OpenedPack | null } | null>(null)
   /** A source open in one of its other dialogs: transform, filters or the alert studio. */
-  const [sourceTool, setSourceTool] = useState<{ tool: 'transform' | 'filters' | 'alert'; id: string } | null>(
-    null
-  )
+  const [sourceTool, setSourceTool] = useState<{
+    tool: 'transform' | 'filters' | 'alert' | 'interact'
+    id: string
+  } | null>(null)
   /** The source being renamed in the sources list. */
   const [renamingSource, setRenamingSource] = useState<string | null>(null)
   /**
@@ -245,7 +263,7 @@ export default function App() {
       const before = studioRef.current
       // Only what the editor arranges is remembered: in studio mode that is
       // the draft, so undoing never reaches past a push to what is on air.
-      if (remember && before && !!before.draft === !!next.draft) {
+      if (remember && before && !!before.draft === !!next.draft && before.collection.id === next.collection.id) {
         const was = editedStudio(before).scenes
         if (was !== editedStudio(next).scenes) {
           const h = history.current
@@ -260,6 +278,11 @@ export default function App() {
         }
       } else if (remember && before && !!before.draft !== !!next.draft) {
         // Entering or leaving studio mode changes what "the scenes" are.
+        history.current = { past: [], future: [], at: 0 }
+        setHistoryVersion((v) => v + 1)
+      }
+      if (before && before.collection.id !== next.collection.id) {
+        // Another collection's scenes are not a step back from this one's.
         history.current = { past: [], future: [], at: 0 }
         setHistoryVersion((v) => v + 1)
       }
@@ -354,6 +377,40 @@ export default function App() {
     [openSourceModal]
   )
 
+  // Hotkeys that are about the scenes or the mixer arrive here; going live,
+  // recording and replays are handled by the main process itself.
+  useEffect(() => {
+    refreshDisplays()
+    return window.hydracast.onHotkey((action) => {
+      const current = studioRef.current
+      if (!current?.enabled) return
+      if (action === 'studio-mode') {
+        updateStudio(current.draft ? leaveStudioMode(current) : resetDraft(current), true)
+      } else if (action === 'push') {
+        if (current.draft) updateStudio(pushDraft(current), true)
+      } else if (action.startsWith('scene:')) {
+        const id = action.slice(6)
+        const view = editedStudio(current)
+        if (view.scenes.some((s) => s.id === id) && view.activeSceneId !== id) {
+          updateStudio(commitEdit(current, { ...view, activeSceneId: id }), true)
+          setSelection([])
+        }
+      } else if (action.startsWith('mute:')) {
+        const id = action.slice(5)
+        updateStudio(
+          {
+            ...current,
+            audio: {
+              ...current.audio,
+              channels: current.audio.channels.map((c) => (c.id === id ? { ...c, muted: !c.muted } : c))
+            }
+          },
+          true
+        )
+      }
+    })
+  }, [updateStudio])
+
   /** Changes a source of the scene being edited, wherever the change comes from. */
   const patchEditedSource = useCallback(
     (id: string, change: Partial<SceneSource>) => {
@@ -406,9 +463,10 @@ export default function App() {
       messages,
       activity,
       viewers: totalViewers(snapshot.viewers),
-      sessionStartedAt: snapshot.sessionStartedAt
+      sessionStartedAt: snapshot.sessionStartedAt,
+      destinations: Object.fromEntries((config?.platforms ?? []).map((p) => [p.id, p.name]))
     })
-  }, [messages, activity, snapshot.viewers, snapshot.sessionStartedAt])
+  }, [messages, activity, snapshot.viewers, snapshot.sessionStartedAt, config?.platforms])
 
   const submitSource = (source: SceneSource, keepOpen = false): void => {
     if (!studio) return
@@ -461,6 +519,9 @@ export default function App() {
     })
     const offWindow = api.onWindowState((s) => setMaximized(s.maximized))
     const offGame = api.onGameSuggestion(setGameSuggestion)
+    const offSaved = api.onRecordingSaved((file, kind) =>
+      toast(`${kind === 'replay' ? 'Replay' : 'Recording'} saved - ${file.split(/[\\/]/).pop()}`)
+    )
     void api.getAccount().then(setAccount)
     const offAccount = api.onAccount(setAccount)
     const offPublish = api.onIngestPublish((publishing) => {
@@ -482,6 +543,7 @@ export default function App() {
       offEncode()
       offWindow()
       offGame()
+      offSaved()
       offAccount()
       offPublish()
     }
@@ -897,7 +959,9 @@ export default function App() {
         <StudioPreview
           studio={config.studio}
           selectedId={selectedSource}
-          onSelect={setSelectedSource}
+          selectedIds={selection}
+          onSelect={selectSource}
+          onSelectAll={setSelection}
           onChange={updateStudio}
           onAdd={() => openSourceModal('add')}
           onEdit={openSourceModal}
@@ -925,7 +989,9 @@ export default function App() {
         <StudioPanel
           studio={config.studio}
           selectedId={selectedSource}
-          onSelect={setSelectedSource}
+          selectedIds={selection}
+          onSelect={selectSource}
+          onSelectAll={setSelection}
           onChange={updateStudio}
           onAdd={() => openSourceModal('add')}
           onEdit={openSourceModal}
@@ -1250,6 +1316,8 @@ export default function App() {
               </div>
             </div>
 
+            <OutputControls state={snapshot.recording} onToast={toast} />
+
             {snapshot.broadcasting ? (
               <button
                 className="btn danger golive"
@@ -1464,6 +1532,9 @@ export default function App() {
           }
           if (sourceTool.tool === 'transform') return <TransformModal key={key} studio={view} {...common} />
           if (sourceTool.tool === 'filters') return <FiltersModal key={key} {...common} />
+          if (sourceTool.tool === 'interact') {
+            return <InteractModal key={key} source={source} onClose={common.onClose} />
+          }
           return <AlertModal key={key} {...common} />
         })()}
       </AnimatePresence>

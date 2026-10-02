@@ -415,7 +415,7 @@ export const ALERT_SECTIONS: { id: string; label: string; fields: SourceField[] 
     fields: [
       { key: 'template', label: 'What it says', type: 'textarea' },
       { key: 'color', label: 'Text', type: 'color', half: true },
-      { key: 'accentColor', label: '{name}', type: 'color', half: true },
+      { key: 'accentColor', label: '{name} and {destination}', type: 'color', half: true },
       { key: 'amountColor', label: '{amount}', type: 'color', half: true },
       { key: 'messageColor', label: '{message}', type: 'color', half: true },
       { key: 'textEffect', label: 'Filled-in words', type: 'select', options: TEXT_EFFECTS, half: true },

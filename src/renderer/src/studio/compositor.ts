@@ -48,6 +48,8 @@ export interface StudioFeedData {
   /** Summed viewers, or -1 when no destination reports one. */
   viewers: number
   sessionStartedAt: number | null
+  /** The name each destination was given, by id, for alerts that say where they came from. */
+  destinations?: Record<string, string>
 }
 
 /** Whatever a source needs opened: a capture, a device, a file or a page. */
@@ -523,6 +525,16 @@ export class Compositor {
   /** The canvas showing what is being edited: the draft in studio mode, else what is on air. */
   get stageCanvas(): HTMLCanvasElement {
     return this.config?.draft ? this.draftCanvas : this.canvas
+  }
+
+  /**
+   * The page behind a browser source: the key it is opened under and the
+   * canvas its pixels arrive on. Null until the page has been opened.
+   */
+  page(source: SceneSource): { key: string; canvas: HTMLCanvasElement } | null {
+    const key = source.kind === 'browser' ? resourceKey(source) : null
+    const resource = key ? this.resources.get(key) : undefined
+    return key && resource?.surface ? { key, canvas: resource.surface.canvas } : null
   }
 
   /** Reloads the page behind a browser source. */
@@ -1419,7 +1431,8 @@ export class Compositor {
 
     const { lines } = formatAlert(source.template, {
       ...event,
-      platform: PLATFORM_NAMES[event.platformKind]
+      platform: PLATFORM_NAMES[event.platformKind],
+      destination: this.feed.destinations?.[event.platformId] ?? PLATFORM_NAMES[event.platformKind]
     })
     const visual =
       resource && resource.status === 'ok' && resource.media && resource.width && resource.height
@@ -1489,6 +1502,8 @@ export class Compositor {
     const plain = source.color || '#ffffff'
     const colors: Record<string, string> = {
       name: source.accentColor || plain,
+      destination: source.accentColor || plain,
+      platform: source.accentColor || plain,
       amount: source.amountColor || source.accentColor || plain,
       message: source.messageColor || plain
     }

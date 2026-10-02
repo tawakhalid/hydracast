@@ -13,7 +13,9 @@ import type {
 } from '@shared/studio'
 import {
   activeScene,
+  addCollection,
   addScene,
+  collectionList,
   commitEdit,
   dropSource,
   duplicateScene,
@@ -31,10 +33,13 @@ import {
   patchSource,
   patchSourceEverywhere,
   pushDraft,
+  removeCollection,
   removeScene,
+  renameCollection,
   renameScene,
   reorderSource,
-  resetDraft
+  resetDraft,
+  switchCollection
 } from '@shared/studio'
 import { compositor } from '../studio/compositor'
 import type { EditHistory, SourceActions, SourceTool } from '../studio/sourceMenu'
@@ -80,8 +85,12 @@ import {
 
 interface Props {
   studio: StudioConfig
+  /** The source selected last. */
   selectedId: string | null
-  onSelect: (id: string | null) => void
+  /** Every selected source. */
+  selectedIds: string[]
+  onSelect: (id: string | null, add?: boolean) => void
+  onSelectAll: (ids: string[]) => void
   /** `immediate` writes the change out at once instead of a moment later. */
   onChange: (next: StudioConfig, immediate?: boolean) => void
   onAdd: () => void
@@ -475,7 +484,9 @@ function RenameInput({
 export default function StudioPanel({
   studio,
   selectedId,
+  selectedIds,
   onSelect,
+  onSelectAll,
   onChange,
   onAdd,
   onEdit,
@@ -497,6 +508,7 @@ export default function StudioPanel({
   const [dragging, setDragging] = useState<string | null>(null)
   const [drop, setDrop] = useState<{ id: string; place: DropPlace } | null>(null)
   const [menu, setMenu] = useState<MenuState | null>(null)
+  const [renamingCollection, setRenamingCollection] = useState(false)
 
   const channels = studio.audio.channels
   const enabled = studio.enabled
@@ -572,7 +584,10 @@ export default function StudioPanel({
   const actions: SourceActions = {
     view,
     edit,
+    selection: selectedIds,
     select: onSelect,
+    selectAll: onSelectAll,
+    drafting: studioMode,
     open: onTool,
     rename: (id) => onRenameSource(id),
     add: onAdd,
@@ -584,6 +599,53 @@ export default function StudioPanel({
     if (next && next !== source.name) patch(source, { name: next })
     onRenameSource(null)
   }
+
+  /** A click on a row: alone it selects, with Ctrl it toggles, with Shift it extends. */
+  const clickRow = (e: { ctrlKey: boolean; shiftKey: boolean }, id: string): void => {
+    if (e.shiftKey && selectedId && selectedId !== id) {
+      const ids = listed.map((s) => s.id)
+      const [from, to] = [ids.indexOf(selectedId), ids.indexOf(id)].sort((a, b) => a - b)
+      if (from >= 0) {
+        // The row clicked ends up last, so it is the one further clicks extend from.
+        const range = ids.slice(from, to + 1).filter((x) => x !== id)
+        onSelectAll([...new Set([...selectedIds, ...range, id])])
+        return
+      }
+    }
+    onSelect(id, e.ctrlKey)
+  }
+
+  // Collections hold what is on air too, so they act on the studio itself
+  // rather than on the draft.
+  const collections = collectionList(studio)
+  const collectionMenu = (): MenuState['items'] => [
+    {
+      label: 'New collection',
+      onClick: () => {
+        onChange(addCollection(studio, 'New collection', () => crypto.randomUUID()), true)
+        onSelect(null)
+        setRenamingCollection(true)
+      }
+    },
+    {
+      label: 'Duplicate this collection',
+      onClick: () => {
+        onChange(addCollection(studio, `${studio.collection.name} copy`, () => crypto.randomUUID(), true), true)
+        onSelect(null)
+      }
+    },
+    { label: 'Rename', onClick: () => setRenamingCollection(true) },
+    'separator',
+    {
+      label: 'Remove this collection',
+      danger: true,
+      disabled: collections.length <= 1,
+      onClick: () => {
+        onChange(removeCollection(studio), true)
+        onSelect(null)
+      }
+    }
+  ]
 
   const switchScene = (id: string): void => {
     if (id === scene.id) return
@@ -873,6 +935,43 @@ export default function StudioPanel({
               <TrashIcon size={13} />
             </button>
           </div>
+          <div className="studio-collection" title="Scene collections: a set of scenes for each kind of stream">
+            {renamingCollection ? (
+              <RenameInput
+                initial={studio.collection.name}
+                onCommit={(name) => {
+                  if (name.trim()) onChange(renameCollection(studio, name.trim().slice(0, 60)), true)
+                  setRenamingCollection(false)
+                }}
+                onCancel={() => setRenamingCollection(false)}
+              />
+            ) : (
+              <select
+                className="input sm"
+                value={studio.collection.id}
+                onChange={(e) => {
+                  onChange(switchCollection(studio, e.target.value), true)
+                  onSelect(null)
+                }}
+              >
+                {collections.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            )}
+            <button
+              className="btn icon sm ghost"
+              title="New, duplicate, rename or remove a scene collection"
+              onClick={(e) => {
+                const at = e.currentTarget.getBoundingClientRect()
+                setMenu({ x: at.left, y: at.bottom + 4, items: collectionMenu() })
+              }}
+            >
+              <LayersIcon size={13} />
+            </button>
+          </div>
           <div className="studio-list">
             {view.scenes.map((s) => (
               <div
@@ -1012,11 +1111,11 @@ export default function StudioPanel({
                   key={s.id}
                   draggable={renamingSource !== s.id}
                   tabIndex={-1}
-                  className={`studio-row ${s.id === selectedId ? 'active' : ''} ${
+                  className={`studio-row ${selectedIds.includes(s.id) ? 'active' : ''} ${
                     shown ? '' : 'hidden-source'
                   } ${folder ? 'nested' : ''} ${dragging === s.id ? 'dragging' : ''} ${over}`}
                   title="Drag to change what is in front - right-click for more"
-                  onClick={() => onSelect(s.id)}
+                  onClick={(e) => clickRow(e, s.id)}
                   onDoubleClick={() => (isFolder ? onRenameSource(s.id) : onEdit(s.id))}
                   onKeyDown={(e) => {
                     if (e.key === 'F2') onRenameSource(s.id)
@@ -1024,8 +1123,14 @@ export default function StudioPanel({
                   onContextMenu={(e) => {
                     e.preventDefault()
                     e.stopPropagation()
-                    onSelect(s.id)
-                    setMenu({ x: e.clientX, y: e.clientY, items: sourceMenu(actions, s) })
+                    // One of several selected keeps them all; anything else is selected alone.
+                    const kept = selectedIds.length > 1 && selectedIds.includes(s.id)
+                    if (!kept) onSelect(s.id)
+                    setMenu({
+                      x: e.clientX,
+                      y: e.clientY,
+                      items: sourceMenu(kept ? actions : { ...actions, selection: [s.id] }, s)
+                    })
                   }}
                   onDragStart={(e) => {
                     e.dataTransfer.effectAllowed = 'move'

@@ -21,8 +21,10 @@ import type { AccountState, LibraryPack } from '@shared/site'
 import type {
   AudioDevice,
   BrowserFrame,
+  BrowserInput,
   BrowserSourceOptions,
   CaptureSource,
+  DisplayInfo,
   StudioConfig
 } from '@shared/studio'
 
@@ -165,6 +167,34 @@ const api = {
     ipcRenderer.invoke('studio:restart', reason),
   studioLog: (level: LogEntry['level'], message: string): void =>
     ipcRenderer.send('studio:log', level, message),
+
+  /** Passes a click, scroll or key press to the page behind a browser source. */
+  browserInput: (key: string, event: BrowserInput): void => ipcRenderer.send('studio:browser-input', key, event),
+
+  startRecording: (): Promise<void> => ipcRenderer.invoke('recording:start'),
+  stopRecording: (): Promise<void> => ipcRenderer.invoke('recording:stop'),
+  startReplay: (): Promise<void> => ipcRenderer.invoke('replay:start'),
+  stopReplay: (): Promise<void> => ipcRenderer.invoke('replay:stop'),
+  /** Saves what the replay buffer holds. Resolves to the file, or null if it could not. */
+  saveReplay: (): Promise<string | null> => ipcRenderer.invoke('replay:save'),
+  recordingFolder: (): Promise<string> => ipcRenderer.invoke('recording:folder'),
+  pickRecordingFolder: (): Promise<string | null> => ipcRenderer.invoke('recording:pick-folder'),
+  /** Shows a recording in Explorer, or opens the recordings folder. */
+  revealRecording: (file?: string): void => ipcRenderer.send('recording:reveal', file),
+  onRecordingSaved: (cb: (file: string, kind: 'recording' | 'replay') => void): (() => void) => {
+    const handler = (_e: unknown, file: string, kind: 'recording' | 'replay'): void => cb(file, kind)
+    ipcRenderer.on('recording-saved', handler)
+    return () => ipcRenderer.removeListener('recording-saved', handler)
+  },
+  /** Global hotkeys are let go of while a new one is being typed. */
+  suspendHotkeys: (suspended: boolean): void => ipcRenderer.send('hotkeys:suspend', suspended),
+  /** A hotkey whose action belongs to the window: a scene, a mixer channel, studio mode. */
+  onHotkey: (cb: (action: string) => void): (() => void) => {
+    const handler = (_e: unknown, action: string): void => cb(action)
+    ipcRenderer.on('hotkey', handler)
+    return () => ipcRenderer.removeListener('hotkey', handler)
+  },
+  listDisplays: (): Promise<DisplayInfo[]> => ipcRenderer.invoke('system:displays'),
 
   detectEncoders: (): Promise<string[]> => ipcRenderer.invoke('system:encoders'),
   getFfmpegPath: (): Promise<string> => ipcRenderer.invoke('system:ffmpeg-path'),
