@@ -41,6 +41,8 @@ interface Props {
   onSelectAll: (ids: string[]) => void
   onChange: (next: StudioConfig) => void
   onAdd: () => void
+  /** Opens the dialog that brings scenes over from Streamlabs. */
+  onImport: () => void
   onEdit: (id: string) => void
   /** Opens a source in its properties, transform or filters dialog. */
   onTool: (tool: SourceTool, id: string) => void
@@ -70,6 +72,7 @@ export default function StudioPreview({
   onSelectAll,
   onChange,
   onAdd,
+  onImport,
   onEdit,
   onTool,
   onRename,
@@ -427,6 +430,9 @@ export default function StudioPreview({
           <button className="btn primary" onClick={onAdd}>
             <PlusIcon />
             Add a source
+          </button>
+          <button className="btn" onClick={onImport}>
+            Import from Streamlabs
           </button>
           <p>
             Add a game, a display, a webcam, an overlay or a chat box. What you arrange here is

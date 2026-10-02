@@ -77,6 +77,8 @@ import TransformModal from './components/TransformModal'
 import FiltersModal from './components/FiltersModal'
 import AlertModal from './components/AlertModal'
 import InteractModal from './components/InteractModal'
+import ImportModal from './components/ImportModal'
+import { resolveImportFit } from '@shared/slobs'
 import OutputControls from './components/OutputControls'
 import { refreshDisplays } from './studio/projector'
 import type { EditHistory, SourceTool } from './studio/sourceMenu'
@@ -201,6 +203,8 @@ export default function App() {
     tool: 'transform' | 'filters' | 'alert' | 'interact'
     id: string
   } | null>(null)
+  /** The dialog that brings scenes over from Streamlabs. */
+  const [importOpen, setImportOpen] = useState(false)
   /** The source being renamed in the sources list. */
   const [renamingSource, setRenamingSource] = useState<string | null>(null)
   /**
@@ -441,6 +445,13 @@ export default function App() {
     const scene = activeScene(view)
     let next = view
     for (const source of scene.sources) {
+      // Brought in from another program and still waiting to learn how big its
+      // content is: now that it is known, it is given the place it had there.
+      if (source.importFit) {
+        const size = source.importFit.textHeight ? compositor.naturalSize(source) : compositor.fullSize(source)
+        if (size) next = patchSource(next, scene.id, source.id, resolveImportFit(source, size))
+        continue
+      }
       if (!hugsItsContent(source)) continue
       const natural = compositor.naturalSize(source)
       if (!natural || hugsContent(source, natural.width, natural.height)) continue
@@ -964,6 +975,7 @@ export default function App() {
           onSelectAll={setSelection}
           onChange={updateStudio}
           onAdd={() => openSourceModal('add')}
+          onImport={() => setImportOpen(true)}
           onEdit={openSourceModal}
           onTool={openSourceTool}
           onRename={setRenamingSource}
@@ -1001,6 +1013,7 @@ export default function App() {
           history={editHistory}
           onEnable={() => updateStudio({ ...config.studio, enabled: true }, true)}
           onPack={(mode) => void openPackModal(mode)}
+          onImport={() => setImportOpen(true)}
         />
       )
       if (config.studio.enabled) {
@@ -1537,6 +1550,20 @@ export default function App() {
           }
           return <AlertModal key={key} {...common} />
         })()}
+      </AnimatePresence>
+
+      {/* ---------------- import from Streamlabs ---------------- */}
+      <AnimatePresence>
+        {importOpen && (
+          <ImportModal
+            studio={config.studio}
+            onClose={() => setImportOpen(false)}
+            onImported={(next) => {
+              updateStudio(next, true)
+              setSelection([])
+            }}
+          />
+        )}
       </AnimatePresence>
 
       {/* ---------------- account login ---------------- */}

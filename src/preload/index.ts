@@ -16,6 +16,7 @@ import type {
   StreamInfoResult
 } from '@shared/types'
 import type { GameSuggestion } from '@shared/gamematch'
+import type { SlobsCollection, SlobsImport, SlobsOptions } from '@shared/slobs'
 import type { Pack } from '@shared/pack'
 import type { AccountState, LibraryPack } from '@shared/site'
 import type {
@@ -195,6 +196,16 @@ const api = {
     return () => ipcRenderer.removeListener('hotkey', handler)
   },
   listDisplays: (): Promise<DisplayInfo[]> => ipcRenderer.invoke('system:displays'),
+
+  /** The scene collections Streamlabs Desktop has on this PC. */
+  listSlobsCollections: (): Promise<SlobsCollection[]> => ipcRenderer.invoke('slobs:list'),
+  /** Asks for a collection file by hand - one copied from another PC. */
+  pickSlobsCollection: (): Promise<string | null> => ipcRenderer.invoke('slobs:pick'),
+  importSlobsCollection: (
+    file: string,
+    name: string,
+    options: SlobsOptions
+  ): Promise<{ result: SlobsImport | null; error: string }> => ipcRenderer.invoke('slobs:import', file, name, options),
 
   detectEncoders: (): Promise<string[]> => ipcRenderer.invoke('system:encoders'),
   getFfmpegPath: (): Promise<string> => ipcRenderer.invoke('system:ffmpeg-path'),

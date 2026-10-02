@@ -105,6 +105,8 @@ interface Props {
   onEnable: () => void
   /** Opens the dialog that exports scenes as a pack, or installs one. */
   onPack: (mode: 'export' | 'import') => void
+  /** Opens the dialog that brings scenes over from Streamlabs. */
+  onImport: () => void
 }
 
 export function SourceKindIcon({ kind, size = 14 }: { kind: SourceKind; size?: number }) {
@@ -495,7 +497,8 @@ export default function StudioPanel({
   onRenameSource,
   history,
   onEnable,
-  onPack
+  onPack,
+  onImport
 }: Props) {
   useSyncExternalStore(compositor.subscribe, compositor.getVersion)
   const [renaming, setRenaming] = useState<string | null>(null)
@@ -635,6 +638,9 @@ export default function StudioPanel({
       }
     },
     { label: 'Rename', onClick: () => setRenamingCollection(true) },
+    'separator',
+    { label: 'Import from Streamlabs...', onClick: onImport },
+    { label: 'Install a pack...', onClick: () => onPack('import') },
     'separator',
     {
       label: 'Remove this collection',

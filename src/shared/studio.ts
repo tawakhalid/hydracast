@@ -136,6 +136,21 @@ export const BLEND_MODES: { value: BlendMode; label: string }[] = [
   { value: 'difference', label: 'Difference' }
 ]
 
+export interface ImportFit {
+  /** Where the content's top-left corner was put, canvas px. */
+  x: number
+  y: number
+  scaleX: number
+  scaleY: number
+  /** Cut off each side, in the content's own pixels. */
+  cropLeft: number
+  cropTop: number
+  cropRight: number
+  cropBottom: number
+  /** Text only: the height it should have; its width follows its words. */
+  textHeight?: number
+}
+
 /** The most of its content a source can have cropped away, per axis. */
 export const MAX_CROP = 0.95
 
@@ -340,6 +355,12 @@ export interface SceneSource extends Box {
   cropBottom?: number
   /** Fill the box whatever the content's shape, instead of fitting inside it. */
   stretch?: boolean
+  /**
+   * Set on a source brought in from another program whose size could not be
+   * known until its content was opened: how that program scaled and cropped
+   * it, in the content's own pixels. Used once, then removed.
+   */
+  importFit?: ImportFit
   /** How the source is combined with what is behind it. */
   blend?: BlendMode
   /** Applied in order to the picture before it reaches the canvas. */
@@ -865,8 +886,26 @@ function ensureSource(raw: Partial<SceneSource>, index: number): SceneSource {
     stretch: !!raw.stretch,
     blend: BLEND_MODES.some((b) => b.value === raw.blend) ? raw.blend : 'normal',
     filters: ensureFilters(raw.filters),
+    importFit: ensureImportFit(raw.importFit),
     ...(kind === 'alert' ? { variants: ensureVariants(raw.variants) } : {})
   }
+}
+
+function ensureImportFit(raw: unknown): ImportFit | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const f = raw as Partial<ImportFit>
+  const fit: ImportFit = {
+    x: num(f.x, 0),
+    y: num(f.y, 0),
+    scaleX: num(f.scaleX, 1) || 1,
+    scaleY: num(f.scaleY, 1) || 1,
+    cropLeft: Math.max(0, num(f.cropLeft, 0)),
+    cropTop: Math.max(0, num(f.cropTop, 0)),
+    cropRight: Math.max(0, num(f.cropRight, 0)),
+    cropBottom: Math.max(0, num(f.cropBottom, 0))
+  }
+  if (typeof f.textHeight === 'number' && f.textHeight > 0) fit.textHeight = f.textHeight
+  return fit
 }
 
 /** Keeps of an alert box's variants only the events and settings that exist. */
@@ -1208,6 +1247,25 @@ export function addCollection(
   }
   const taken = collectionList(studio).map((c) => c.name)
   const added: SceneCollection = { id, name: uniqueName(name, taken, 'Collection'), scenes, activeSceneId }
+  return switchCollection({ ...studio, collections: [...studio.collections, added] }, id)
+}
+
+/** Adds a collection made elsewhere - an import - under a name of its own, and switches to it. */
+export function addCollectionWith(
+  studio: StudioConfig,
+  id: string,
+  name: string,
+  scenes: Scene[],
+  activeSceneId: string
+): StudioConfig {
+  if (!scenes.length) return studio
+  const taken = collectionList(studio).map((c) => c.name)
+  const added: SceneCollection = {
+    id,
+    name: uniqueName(name, taken, 'Collection'),
+    scenes,
+    activeSceneId: scenes.some((s) => s.id === activeSceneId) ? activeSceneId : scenes[0].id
+  }
   return switchCollection({ ...studio, collections: [...studio.collections, added] }, id)
 }
 

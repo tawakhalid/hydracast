@@ -164,6 +164,30 @@ group into a folder, copy, duplicate, remove, hide, lock.
 one for each game, or one for streaming and one for recording. The button beside it makes a new
 collection, duplicates the one in use, renames or removes it. Switching changes what is on air.
 
+**Importing from Streamlabs.** The button beside the collection picker, or an empty scene's
+**Import from Streamlabs**, brings a Streamlabs Desktop scene collection over as a collection of
+its own. Hydracast finds the collections Streamlabs keeps on this PC by itself - Streamlabs need
+not be open, and nothing in it is changed - or you can choose a collection file copied from
+another PC (`%APPDATA%\slobs-client\SceneCollections`). What comes over:
+
+| From Streamlabs | In Hydracast |
+| --- | --- |
+| Scenes, their order, folders, hidden and locked | The same; a folder inside a folder joins the outer one |
+| Position, scale, crop, rotation, blending | The same place on the canvas, fitted to your canvas size |
+| Media, image, slide show, colour, text, browser, scene sources | The matching source, with its settings |
+| Game, window and display capture, video capture device | The matching capture; a window is found again by its title, a display and a camera are yours to pick |
+| Stream labels | A stream label of the same kind |
+| Alert box, chat box and other widgets | The same widget page as a browser source - or, if you tick it, Hydracast's own alert box, chat box, event list and viewer count |
+| Chroma key, colour correction, crop and scroll filters | The matching filter |
+| Desktop audio and microphones, with gain, noise gate, compressor | Mixer channels |
+| The scene transition, stinger video included | The transition |
+
+The videos and pictures a collection uses are copied into Hydracast's own folder, so the scenes
+go on working if Streamlabs is uninstalled. Anything with no equivalent - a VLC source, a LUT
+filter - is listed when the import finishes, along with what needs a look, such as a font to
+install. A window, game or video takes its final size the first time its scene is shown, once
+Hydracast has seen how big it is.
+
 **Projectors.** Right-click the preview and choose **Projector** to show what is on air in a
 window of its own or fullscreen on any monitor - for a second screen, or a window another
 program can share. In Studio mode the preview can be projected too. Escape or a double-click

@@ -3888,3 +3888,65 @@ textarea.input {
 .interact-page:focus {
   box-shadow: 0 0 0 2px var(--accent);
 }
+
+/* ---- import from Streamlabs ---- */
+
+.modal.import-modal {
+  width: min(640px, 100%);
+}
+.import-collections {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.import-collection {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  column-gap: 10px;
+  row-gap: 2px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  text-align: left;
+  background: rgba(255, 255, 255, 0.035);
+  box-shadow: inset 0 0 0 1px var(--stroke);
+}
+.import-collection:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+.import-collection.on {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.import-collection .t {
+  font-size: 13.5px;
+  font-weight: 700;
+}
+.import-collection .hint {
+  grid-column: 2 / -1;
+}
+.import-done {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  font-size: 13.5px;
+  color: var(--text);
+  background: color-mix(in srgb, var(--ok) 10%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ok) 32%, transparent);
+}
+.import-done svg {
+  flex-shrink: 0;
+  color: var(--ok);
+}
+.import-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-dim);
+}
+.studio-idle .btn + .btn {
+  margin-top: 8px;
+}

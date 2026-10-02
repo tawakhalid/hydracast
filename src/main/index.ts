@@ -30,6 +30,8 @@ import type {
 import { supportsStreamInfo } from '@shared/types'
 import type { BrowserInput, BrowserSourceOptions, CaptureSource, DisplayInfo, StudioConfig } from '@shared/studio'
 import { Recorder } from './recorder'
+import { importSlobsCollection, listSlobsCollections } from './slobs'
+import type { SlobsOptions } from '@shared/slobs'
 import type { RecorderSetup } from './recorder'
 import type { RecordingState } from '@shared/recording'
 import {
@@ -1251,6 +1253,38 @@ function registerIpc(): void {
       }
     }
   )
+
+  /* ------------------------------------------- importing from Streamlabs ---*/
+
+  ipcMain.handle('slobs:list', () => listSlobsCollections(app.getPath('appData')))
+  ipcMain.handle('slobs:pick', async () => {
+    const result = await dialog.showOpenDialog({
+      title: 'Choose a Streamlabs scene collection',
+      defaultPath: path.join(app.getPath('appData'), 'slobs-client', 'SceneCollections'),
+      properties: ['openFile'],
+      filters: [{ name: 'Streamlabs scene collection', extensions: ['json'] }]
+    })
+    return result.canceled ? null : (result.filePaths[0] ?? null)
+  })
+  ipcMain.handle('slobs:import', async (_e, file: string, name: string, options: SlobsOptions) => {
+    try {
+      // Only ever a collection .json: the path comes from the list above or from the dialog.
+      if (typeof file !== 'string' || path.extname(file).toLowerCase() !== '.json') {
+        throw new Error('That is not a scene collection file')
+      }
+      const result = await importSlobsCollection(
+        file,
+        String(name ?? '').slice(0, 60),
+        { nativeWidgets: !!options?.nativeWidgets },
+        path.join(app.getPath('userData'), 'imports'),
+        randomUUID
+      )
+      log('success', 'studio', `Read ${result.report.scenes} scenes and ${result.report.sources} sources from Streamlabs`)
+      return { result, error: '' }
+    } catch (err) {
+      return { result: null, error: (err as Error).message }
+    }
+  })
 
   ipcMain.handle('pack:open', async (): Promise<(OpenedPack & { error: string }) | { error: string } | null> => {
     const result = await dialog.showOpenDialog({
