@@ -62,18 +62,18 @@ check('a blank name still yields something usable', uniqueLayoutName('   ', layo
 const moved = movePanel(base(), 'destinations', -1)
 check(
   'moving a panel up reorders its region',
-  panelsIn(moved, 'left').map((p) => p.id).join(',') === 'destinations,preview',
+  panelsIn(moved, 'left').map((p) => p.id).join(',') === 'preview,destinations,scenes',
   panelsIn(moved, 'left').map((p) => p.id).join(',')
 )
 check(
   'moving up at the top is a no-op',
   panelsIn(movePanel(base(), 'preview', -1), 'left').map((p) => p.id).join(',') ===
-    'preview,destinations'
+    'preview,scenes,destinations'
 )
 check(
   'moving down at the bottom is a no-op',
   panelsIn(movePanel(base(), 'destinations', 1), 'left').map((p) => p.id).join(',') ===
-    'preview,destinations'
+    'preview,scenes,destinations'
 )
 check(
   'orders stay contiguous after a move',
@@ -97,7 +97,7 @@ check('editing returns a copy, not the original', hidden.panels !== base().panel
 const dropped = placePanel(base(), 'chat', 'left', 0)
 check(
   'a panel dropped at index 0 lands first in the target region',
-  panelsIn(dropped, 'left').map((p) => p.id).join(',') === 'chat,preview,destinations',
+  panelsIn(dropped, 'left').map((p) => p.id).join(',') === 'chat,preview,scenes,destinations',
   panelsIn(dropped, 'left').map((p) => p.id).join(',')
 )
 check('it leaves its old region', !panelsIn(dropped, 'right').some((p) => p.id === 'chat'))
@@ -106,7 +106,7 @@ check('the old region renumbers from zero', panelsIn(dropped, 'right').every((p,
 const middle = placePanel(base(), 'chat', 'left', 1)
 check(
   'dropping between two panels inserts there',
-  panelsIn(middle, 'left').map((p) => p.id).join(',') === 'preview,chat,destinations',
+  panelsIn(middle, 'left').map((p) => p.id).join(',') === 'preview,chat,scenes,destinations',
   panelsIn(middle, 'left').map((p) => p.id).join(',')
 )
 
@@ -120,7 +120,7 @@ check(
 const within = placePanel(base(), 'destinations', 'left', 0)
 check(
   'reordering within a region works without a region change',
-  panelsIn(within, 'left').map((p) => p.id).join(',') === 'destinations,preview'
+  panelsIn(within, 'left').map((p) => p.id).join(',') === 'destinations,preview,scenes'
 )
 
 // A hidden panel must keep its place rather than being shuffled by a drop it
@@ -133,7 +133,7 @@ check(
 )
 check(
   'the drop still lands where the indicator pointed',
-  panelsIn(overHidden, 'left').map((p) => p.id).join(',') === 'chat,destinations',
+  panelsIn(overHidden, 'left').map((p) => p.id).join(',') === 'chat,scenes,destinations',
   panelsIn(overHidden, 'left').map((p) => p.id).join(',')
 )
 
@@ -227,6 +227,7 @@ check('the built-in layout is named Default', builtIn.name === 'Default')
 check('the built-in layout is flagged so the UI can protect it', builtIn.builtIn === true)
 check('every default panel starts visible', DEFAULT_PANELS.every((p) => p.visible))
 check('the activity panel exists by default', DEFAULT_PANELS.some((p) => p.id === 'activity'))
+check('the scenes panel exists by default', DEFAULT_PANELS.some((p) => p.id === 'scenes'))
 
 // ---- the middle column -----------------------------------------------------
 // Added after two columns proved too few. The risk in widening this is a panel

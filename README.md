@@ -2,20 +2,20 @@
 
 [![Release](https://img.shields.io/github/v/release/tawakhalid/hydracast?style=flat-square)](https://github.com/tawakhalid/hydracast/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/tawakhalid/hydracast/total?style=flat-square)](https://github.com/tawakhalid/hydracast/releases)
-[![Licence](https://img.shields.io/badge/licence-MIT-blue?style=flat-square)](LICENSE)
 
-**Free and open source. No account, no subscription, no bitrate tax.**
+**Free to use. No subscription, no bitrate tax.**
 
-One stream in from Streamlabs or OBS, many streams out. Hydracast takes a single local feed and
-fans it out to Twitch, YouTube, Kick, Facebook, Trovo, TikTok or any custom RTMP endpoint - each
-destination with its own stream key, its own video bitrate, and its own on/off switch. Live
-latency, health and viewer count per platform, a local preview, and every platform's chat merged
-into one timestamped feed.
+One stream in, many streams out. Build the stream inside Hydracast from scenes and sources, or
+feed it one from Streamlabs or OBS, and Hydracast fans it out to Twitch, YouTube, Kick, Facebook,
+Trovo, TikTok or any custom RTMP endpoint - each destination with its own stream key, its own
+video bitrate, and its own on/off switch. Live latency, health and viewer count per platform, a
+local preview, and every platform's chat merged into one timestamped feed.
 
 ```
-Streamlabs / OBS ─▶ rtmp://localhost:1935/live ─▶ Hydracast ─┬─▶ Twitch    (passthrough)
-                                                             ├─▶ YouTube   (re-encode 4500k)
-                                                             └─▶ Kick      (re-encode 6000k)
+Built-in studio ─┐
+                 ├─▶ rtmp://localhost:1935/live ─▶ Hydracast ─┬─▶ Twitch    (passthrough)
+Streamlabs / OBS ┘                                            ├─▶ YouTube   (re-encode 4500k)
+                                                              └─▶ Kick      (re-encode 6000k)
 ```
 
 ---
@@ -54,6 +54,134 @@ npm run dist
 
 The installer lands in `release/`. `npm run dist:portable` produces a single portable `.exe`
 instead.
+
+---
+
+## The built-in studio
+
+Hydracast can produce the stream itself, so Streamlabs or OBS is optional. The **Scenes & sources**
+panel under the preview holds three docks:
+
+- **Scenes** - named layouts you switch between with a click, live or not.
+- **Sources** - what is in the selected scene, front-most first. Drag a row to change what is in
+  front of what. Each can be hidden, locked, fitted to the canvas or removed, and grouped into
+  **folders**: drop a source on a folder to put it in, and hiding, locking or dragging the folder
+  does the same to everything inside. Removing a folder leaves its sources in the scene.
+- **Audio mixer** - press **+** to tick which output devices (what the PC plays) and which inputs
+  (microphones, line in) are on the mixer; anything not ticked is not in the stream. Each strip has
+  a meter, a fader, a mute and, under the sliders button, its device, boost, balance, mono
+  downmix, sync offset, monitoring, noise suppression (inputs), a noise gate and a compressor. A
+  media file playing in the live scene gets a strip of its own.
+
+Above the docks is the **Live / Studio** switch. In *Live* every change is on air as you make it.
+In *Studio* the same scenes and sources are edited as a private copy - the preview shows that copy,
+with the real feed in a small monitor in the corner - and nothing reaches the audience until **Push
+to live**. **Discard** starts over from what is on air. The mixer is always live in both modes.
+
+Sources are added from a grouped list, and every one opens a properties dialog (double-click it)
+with the settings below.
+
+| Group | Source | Settings |
+| --- | --- | --- |
+| **Captures** | Game capture | Mode: *Auto*, *Capture any fullscreen application*, *Capture specific window* |
+| | Display capture | Which monitor |
+| | Window capture | Which window - followed as it moves, resizes or reopens |
+| | Video capture device | Device, resolution, frame rate, flip |
+| **Media** | Media file | File, loop, restart when shown, speed, volume, mute, flip |
+| | Image | File, flip |
+| | Image slide show | Images, time per slide, fade or cut, transition speed, loop, randomise |
+| **Text & drawings** | Text | Text or a file to read it from, font, bold, italic, alignment, uppercase, colour, gradient, outline, background |
+| | Color block | Colour |
+| **Widgets** | Alert box | Which events, time on screen, text style |
+| | Chat box | Text size, hide-after, platform names, text style |
+| | Event list | The same, for follows, subs, gifts, cheers and raids |
+| | Viewer count | Prefix, text style |
+| | Stream label | Uptime, clock, or latest follower / subscriber / gifter / cheer / tip / raid |
+| **Advanced** | Browser source | URL, width, height, frame rate, custom CSS, mute |
+| | Scene | Another scene, nested |
+| | Folder | Groups sources in the list |
+
+**Essentials** at the top of the list repeats the ones most streams start with. Every source also
+has an opacity, and a source that already exists in another scene can be reused from the *Source*
+menu when adding one of the same kind.
+
+The widgets are drawn by Hydracast from the chat, activity and viewer data it already reads from
+Twitch, YouTube and Kick, so they need no Streamlabs account. To use Streamlabs' or StreamElements'
+own alert box and overlays instead, paste the widget URL into a **Browser source**.
+
+Game capture follows whichever window covers a whole monitor. *Auto* keeps hold of a game once it
+has found it, so tabbing out to read chat does not blank the stream; *Capture any fullscreen
+application* lets go as soon as the game stops being fullscreen.
+
+Arrange sources directly on the preview: drag to move, drag a corner to resize, arrow keys to
+nudge (Shift for 10 px), Delete to remove, double-click for properties. A dragged source snaps to
+the canvas edges and centre lines; hold Ctrl to place it freely. The selection outline is never
+part of the stream.
+
+**Transitions.** The **Transition** picker beside the Live / Studio switch sets how one scene
+gives way to the next on air: cut, fade, slide, zoom, or a **stinger** - a video (WebM keeps its
+transparency) played over the change, with the scene underneath swapped at the *cut* point you set.
+
+**Animations.** Every visual source has *Appears with* and *Leaves with* under **Animation** in its
+properties - fade, slide, zoom or pop. They play when the source is shown or hidden, and when its
+scene goes on air.
+
+**Alert boxes** are built from their settings rather than fixed: the text is a template
+(`{name}`, `{detail}`, `{amount}`, `{message}`, `{platform}`; a line with nothing to say is left
+out), each alert arrives and leaves with an animation of its own, the name has its own colour, and
+an image or video and a sound can be attached. **Test alert** in the properties plays one. For a
+different look per event, add one alert box per event and tick only that event in each.
+
+**Packs.** The two arrows at the top of **Scenes** export and install packs: a `.hydrapack` file
+holding chosen scenes, everything in them, the images, videos and sounds they use, and optionally
+the scene transition. Installing adds the scenes beside your own, scaled to your canvas, and never
+changes what is on air. A pack is treated as someone else's file: it can only use the files it
+carries, cannot open pages from disk, and does not choose which window, camera or device you
+capture - those arrive empty for you to point at your own.
+
+**Your account.** The person icon in the sidebar signs this PC in to your Hydracast account: it
+shows a code, you confirm it in your browser, and no password is typed into the app. Signed in,
+your scenes are saved here first and then backed up to the account - retried by itself if it does
+not get through - and a PC with no scenes of its own starts from that backup. **Library** lists
+the packs you have bought or published; *Add to my scenes* brings one in. Purchased packs are kept
+encrypted and tied to your account and this PC, work on up to three PCs, keep working offline for
+a week at a time, and are left out of anything you export. The backup holds your scenes and their
+settings, not the image and video files on your disk.
+
+**Game detection.** When a game has been the window in front for a few seconds, Hydracast looks
+its name up in Twitch's (or Kick's) category list and, if the channel is not already set to it,
+pops up *"Playing X? Set it as the game on Twitch and Kick"*. **Set game** pushes the category to
+every connected destination; **Not now** drops that game until Hydracast restarts. It only ever
+asks - nothing is changed without the click - and it needs at least one connected Twitch or Kick
+account. Switch it off under **Settings → Application → Suggest the game being played**.
+
+Canvas size, frame rate, bitrate and encoder are under **Settings → Application → Video source**.
+With the encoder on *Auto*, Hydracast tries NVENC, QuickSync and AMF against your actual GPU and
+falls back to x264. Pressing **Go live** starts the studio's encoder and then the destinations; it
+stops again when the last destination does.
+
+What it does not do, and why:
+
+- **Hook into the game.** OBS and Streamlabs inject a DLL into the game to read its frames; Hydracast
+  captures the game's window from outside. That is why Game capture has no anti-cheat hook, hook
+  rate, third-party overlay, premultiplied alpha or 10-bit colour space options - they configure a
+  hook that is not there. The practical cost: a game in *exclusive* fullscreen may capture black, so
+  run it borderless or use Display capture.
+- **Capture one application's audio.** The mixer captures whole output devices. To separate the
+  game from music or voice chat, route them to different devices - Windows' per-app output
+  setting, or a virtual mixer such as Wave Link or VoiceMeeter - and tick the ones you want.
+- **Separate audio tracks.** Everything on the mixer goes out as one stereo mix.
+- **Hide the mouse cursor** in display and window captures.
+- **Streamlabs' cloud widgets natively** (tip jar, goals, stream boss, spin wheel, media share).
+  They are web pages served from a Streamlabs account - add them as a Browser source.
+- **Browse the catalogue from inside the app.** Packs are found and bought on the website
+  (`site/`); the app's **Account** window lists what you own and adds it to your scenes.
+- **Animated GIFs.** An image is drawn as its first frame; use a WebM for anything that moves.
+- **Instant replay, NDI, VLC playlists and OpenVR capture.**
+
+An install that was already streaming through Streamlabs keeps doing so after an update: the
+studio arrives switched off, and one button in the panel turns it on. **Use Streamlabs / OBS** in
+the same panel switches back.
 
 ---
 
@@ -309,18 +437,7 @@ ffmpeg resolution order: the path set in Settings, then the bundled `ffmpeg-stat
 
 ---
 
-## Contributing
-
-Issues and pull requests are welcome. Hydracast is MIT licensed and intended to stay free for the
-community forever - if it saves you a subscription, that is the whole point.
-
-Ideas that would help most:
-
-- A chat connector for Trovo
-- Per-destination audio track selection
-- Stream health alerts (desktop notification when a platform drops)
-- macOS and Linux builds
-
 ## Licence
 
-[MIT](LICENSE) - Copyright (c) 2026 Khalid Tawabini
+Proprietary - Copyright (c) 2026 Khalid Tawabini. All rights reserved. See [LICENSE](LICENSE).
+Versions published earlier under the MIT License stay under it.

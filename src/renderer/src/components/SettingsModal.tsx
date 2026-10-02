@@ -17,6 +17,8 @@ import {
   supportsStreamInfo,
   titleFor
 } from '@shared/types'
+import type { StudioConfig } from '@shared/studio'
+import { CANVAS_PRESETS, rescaleStudio } from '@shared/studio'
 import StreamInfoCard from './StreamInfoCard'
 import StreamInfoModal from './StreamInfoModal'
 import {
@@ -171,6 +173,9 @@ export default function SettingsModal({
 
   const patchSettings = (patch: Partial<AppSettings>): void =>
     setDraft((d) => ({ ...d, settings: { ...d.settings, ...patch } }))
+
+  const patchStudio = (patch: Partial<StudioConfig>): void =>
+    setDraft((d) => ({ ...d, studio: { ...d.studio, ...patch } }))
 
   const toggleReveal = (id: string): void =>
     setRevealed((prev) => {
@@ -902,7 +907,114 @@ export default function SettingsModal({
 
           {tab === 'app' && (
             <>
-              <div className="section-label">Local ingest (point Streamlabs here)</div>
+              <div className="section-label">Video source</div>
+              <div className="field">
+                <label>Where the stream comes from</label>
+                <select
+                  className="input"
+                  value={draft.studio.enabled ? 'studio' : 'external'}
+                  onChange={(e) => patchStudio({ enabled: e.target.value === 'studio' })}
+                >
+                  <option value="studio">Built-in studio - scenes and sources in Hydracast</option>
+                  <option value="external">Streamlabs or OBS - publish into the local ingest</option>
+                </select>
+              </div>
+
+              {draft.studio.enabled && (
+                <>
+                  <div className="row c3">
+                    <div className="field">
+                      <label>Canvas</label>
+                      <select
+                        className="input"
+                        value={`${draft.studio.width}x${draft.studio.height}`}
+                        onChange={(e) => {
+                          const [width, height] = e.target.value.split('x').map(Number)
+                          // Sources move with the canvas, so a layout built at
+                          // one size is not left hanging off the edge of another.
+                          setDraft((d) => ({ ...d, studio: rescaleStudio(d.studio, width, height) }))
+                        }}
+                      >
+                        {!CANVAS_PRESETS.some(
+                          (c) => c.width === draft.studio.width && c.height === draft.studio.height
+                        ) && (
+                          <option value={`${draft.studio.width}x${draft.studio.height}`}>
+                            {draft.studio.width}x{draft.studio.height}
+                          </option>
+                        )}
+                        {CANVAS_PRESETS.map((c) => (
+                          <option key={c.label} value={`${c.width}x${c.height}`}>
+                            {c.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label>Frame rate</label>
+                      <select
+                        className="input"
+                        value={draft.studio.fps}
+                        onChange={(e) => patchStudio({ fps: Number(e.target.value) })}
+                      >
+                        <option value={60}>60 fps</option>
+                        <option value={30}>30 fps</option>
+                        <option value={24}>24 fps</option>
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label>Video bitrate (kbps)</label>
+                      <input
+                        className="input mono"
+                        type="number"
+                        min={300}
+                        max={51000}
+                        step={100}
+                        value={draft.studio.videoBitrate}
+                        onChange={(e) => patchStudio({ videoBitrate: Number(e.target.value) })}
+                      />
+                    </div>
+                  </div>
+                  <div className="row c2">
+                    <div className="field">
+                      <label>Encoder</label>
+                      <select
+                        className="input"
+                        value={draft.studio.encoder}
+                        onChange={(e) => patchStudio({ encoder: e.target.value as EncoderKind })}
+                      >
+                        <option value="auto">Auto - use the GPU when it can</option>
+                        <option value="x264">x264 (CPU)</option>
+                        <option value="nvenc">NVENC (NVIDIA)</option>
+                        <option value="qsv">QuickSync (Intel)</option>
+                        <option value="amf">AMF (AMD)</option>
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label>Audio bitrate (kbps)</label>
+                      <input
+                        className="input mono"
+                        type="number"
+                        min={32}
+                        max={320}
+                        step={32}
+                        value={draft.studio.audioBitrate}
+                        onChange={(e) => patchStudio({ audioBitrate: Number(e.target.value) })}
+                      />
+                    </div>
+                  </div>
+                  <div className="hint">
+                    This is the stream every destination starts from. A destination set to
+                    Passthrough receives it untouched; one set to Re-encode gets its own bitrate.
+                    Changes apply the next time you go live.
+                  </div>
+                </>
+              )}
+
+              <div className="section-label">
+                {draft.studio.enabled
+                  ? 'Local ingest (used internally by the studio)'
+                  : 'Local ingest (point Streamlabs here)'}
+              </div>
               <div className="row c2">
                 <div className="field">
                   <label>RTMP port</label>
@@ -962,6 +1074,12 @@ export default function SettingsModal({
                 onChange={(v) => patchSettings({ autoStartOnIngest: v })}
                 title="Go live automatically"
                 description="Start every enabled destination as soon as Streamlabs connects"
+              />
+              <Check
+                checked={draft.settings.suggestGame}
+                onChange={(v) => patchSettings({ suggestGame: v })}
+                title="Suggest the game being played"
+                description="When a game comes to the front, offer to set it as the category on every connected destination"
               />
               <Check
                 checked={draft.settings.autoReconnect}

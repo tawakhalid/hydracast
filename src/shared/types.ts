@@ -2,6 +2,7 @@
  * Shared contract between the Electron main process and the renderer.
  * Everything crossing the IPC bridge is typed here.
  */
+import type { StudioConfig, StudioState } from './studio'
 
 export type PlatformKind =
   'twitch' | 'youtube' | 'kick' | 'facebook' | 'trovo' | 'tiktok' | 'custom'
@@ -83,7 +84,7 @@ export interface Platform {
 }
 
 /** A movable panel in the broadcast workspace. */
-export type PanelId = 'preview' | 'destinations' | 'chat' | 'activity'
+export type PanelId = 'preview' | 'scenes' | 'destinations' | 'chat' | 'activity'
 
 /** Which column a panel sits in. */
 export type PanelRegion = 'left' | 'center' | 'right'
@@ -141,14 +142,16 @@ export const DEFAULT_LAYOUT_ID = 'default'
 
 export const PANEL_TITLES: Record<PanelId, string> = {
   preview: 'Preview',
+  scenes: 'Scenes & sources',
   destinations: 'Destinations',
   chat: 'Chat',
   activity: 'Activity'
 }
 
 export const DEFAULT_PANELS: PanelState[] = [
-  { id: 'preview', region: 'left', order: 0, flex: 1, visible: true, collapsed: false },
-  { id: 'destinations', region: 'left', order: 1, flex: 1.4, visible: true, collapsed: false },
+  { id: 'preview', region: 'left', order: 0, flex: 1.3, visible: true, collapsed: false },
+  { id: 'scenes', region: 'left', order: 1, flex: 0.8, visible: true, collapsed: false },
+  { id: 'destinations', region: 'left', order: 2, flex: 1.2, visible: true, collapsed: false },
   { id: 'chat', region: 'right', order: 0, flex: 2, visible: true, collapsed: false },
   { id: 'activity', region: 'right', order: 1, flex: 1, visible: true, collapsed: false }
 ]
@@ -185,6 +188,8 @@ export interface AppSettings {
   theme: 'midnight' | 'nebula' | 'carbon'
   /** One title pushed to every connected destination; see StreamInfoPlan. */
   streamInfo: StreamInfoPlan
+  /** Offer to set the category when a game comes to the front. */
+  suggestGame: boolean
 }
 
 /**
@@ -217,6 +222,8 @@ export function titleFor(plan: StreamInfoPlan, platformId: string): string {
 export interface AppConfig {
   settings: AppSettings
   platforms: Platform[]
+  /** Scenes, sources and the encoder used when Hydracast produces the stream. */
+  studio: StudioConfig
 }
 
 export type RelayStatus = 'idle' | 'starting' | 'live' | 'reconnecting' | 'error' | 'stopping'
@@ -605,6 +612,7 @@ export interface Snapshot {
   viewers: Record<string, ViewerCount>
   /** Keyed by platform id; every auth-capable destination appears. */
   auth: Record<string, AuthStatus>
+  studio: StudioState
   broadcasting: boolean
   sessionStartedAt: number | null
 }
@@ -730,7 +738,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   activeLayoutId: DEFAULT_LAYOUT_ID,
   draftLayout: null,
   theme: 'midnight',
-  streamInfo: { enabled: false, title: '', overrides: {}, categories: {} }
+  streamInfo: { enabled: false, title: '', overrides: {}, categories: {} },
+  suggestGame: true
 }
 
 /**

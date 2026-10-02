@@ -1,4 +1,15 @@
-import { app, BrowserWindow, dialog, ipcMain, screen, shell } from 'electron'
+import {
+  app,
+  BrowserWindow,
+  desktopCapturer,
+  dialog,
+  ipcMain,
+  net,
+  protocol,
+  safeStorage,
+  screen,
+  shell
+} from 'electron'
 import { randomUUID } from 'crypto'
 import path from 'path'
 import type {
@@ -15,12 +26,14 @@ import type {
   StreamInfoResult
 } from '@shared/types'
 import { supportsStreamInfo } from '@shared/types'
+import type { BrowserSourceOptions, CaptureSource, StudioConfig } from '@shared/studio'
 import {
   addPlatform,
   getConfig,
   initConfig,
   removePlatform,
   saveConfig,
+  saveStudio,
   updatePlatform
 } from './config'
 import { IngestServer } from './ingest'
@@ -34,6 +47,33 @@ import { ChatSender } from './chat/send'
 import { TwitchEventSub } from './eventsub'
 import { KickFollows } from './kickfollows'
 import { fetchStreamInfo, pushStreamInfo, searchCategories } from './streaminfo'
+import { buildFeedArgs, resolveFeedEncoder, StudioFeed } from './studio'
+import { BrowserSources, lockDownBrowserSources } from './browsersource'
+import { FullscreenWatcher } from './gamewatch'
+import { OutputCapture } from './loopback'
+import { GameDetector } from './gamedetect'
+import { Account } from './account'
+import { Vault } from './vault'
+import { closeVault, setVaultReader } from './media'
+import { readPack, withoutData } from '@shared/pack'
+import { DEFAULT_SITE_URL, LICENCE_PUBLIC_KEY } from '@shared/site'
+import { ensureStudio } from '@shared/studio'
+import os from 'os'
+import { discardPack, installPackFiles, openPack, writePack } from './packs'
+import type { OpenedPack } from './packs'
+import type { Pack } from '@shared/pack'
+import { PACK_EXTENSION } from '@shared/pack'
+import { matchCategory } from '@shared/gamematch'
+import {
+  IMAGE_TYPES,
+  MEDIA_SCHEME,
+  MEDIA_TYPES,
+  mediaUrl,
+  readImage,
+  readText,
+  serveMedia,
+  TEXT_TYPES
+} from './media'
 
 let mainWindow: BrowserWindow | null = null
 let ingest: IngestServer
@@ -44,13 +84,33 @@ let auth: AuthSession
 let sender: ChatSender
 let follows: TwitchEventSub
 let kickFollows: KickFollows
+let feed: StudioFeed
+let browserSources: BrowserSources
+let gameWatcher: FullscreenWatcher
+let outputCapture: OutputCapture
+let gameDetector: GameDetector
+let account: Account
+let vault: Vault
+/** True from the moment the studio is asked to encode until it is told to stop. */
+let feedWanted = false
+/**
+ * Identifies one recording. A restarted encoder needs a recording that starts
+ * with a fresh header, so chunks still in flight from the previous one are
+ * recognised by their generation and dropped.
+ */
+let feedGeneration = 0
+let feedRestart: NodeJS.Timeout | null = null
+/** Unexpected exits since the feed last reached the ingest. */
+let feedFailures = 0
+/** Non-zero while a start is in flight, so the idle check does not undo it. */
+let feedStarting = 0
 let tickTimer: NodeJS.Timeout | null = null
 let sessionStartedAt: number | null = null
 const logs: LogEntry[] = []
 
-function send(channel: string, payload: unknown): void {
+function send(channel: string, ...payload: unknown[]): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send(channel, payload)
+    mainWindow.webContents.send(channel, ...payload)
   }
 }
 
@@ -78,6 +138,7 @@ function snapshot(): Snapshot {
     chatStatus: chat.getStatus(),
     viewers: viewers.getCounts(),
     auth: auth.getStatus(),
+    studio: { encoding: feed.running },
     broadcasting: relays.isAnyLive(),
     sessionStartedAt
   }
@@ -103,6 +164,10 @@ function createWindow(): void {
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),
       sandbox: false,
+      // The studio composites in this window. Chromium would otherwise slow its
+      // timers to a crawl the moment the window is minimised or covered, which
+      // is exactly where it sits while its owner is in a game.
+      backgroundThrottling: false,
       contextIsolation: true,
       nodeIntegration: false
     }
@@ -150,6 +215,123 @@ async function bootServices(): Promise<void> {
     return token ? { token, scopes: account.scopes } : null
   })
 
+  browserSources = new BrowserSources(
+    (frame) => send('studio-browser-frame', frame),
+    (level, message) => log(level, 'studio', message)
+  )
+  lockDownBrowserSources()
+  outputCapture = new OutputCapture(
+    (deviceId, data) => send('studio-output-data', deviceId, data),
+    (deviceId, detail) => send('studio-output-end', deviceId, detail),
+    (level, message) => log(level, 'studio', message)
+  )
+  /** The connected destinations whose category Hydracast can set, Twitch first. */
+  const infoPlatforms = (): Platform[] =>
+    getConfig()
+      .platforms.filter((p) => supportsStreamInfo(p.kind) && auth.account(p.id))
+      .sort((a, b) => Number(b.kind === 'twitch') - Number(a.kind === 'twitch'))
+  gameDetector = new GameDetector({
+    enabled: () => getConfig().settings.suggestGame && infoPlatforms().length > 0,
+    destinations: () => infoPlatforms().map((p) => p.name),
+    // Twitch's catalogue is the fuller of the two, so it is asked when it is there.
+    search: async (query) => {
+      const platform = infoPlatforms()[0]
+      const token = platform ? await auth.ensureToken(platform.id) : ''
+      return platform && token ? searchCategories(platform, token, query) : []
+    },
+    currentGame: async () => {
+      const platform = infoPlatforms()[0]
+      const account = platform && auth.account(platform.id)
+      const token = platform ? await auth.ensureToken(platform.id) : ''
+      if (!platform || !account || !token) return null
+      return (await fetchStreamInfo(platform, token, account.userId))?.categoryName || null
+    },
+    suggest: (suggestion) => send('game-suggestion', suggestion),
+    log: (level, message) => log(level, 'studio', message)
+  })
+  // Accounts connect and disconnect without a config save to hang this on.
+  setInterval(() => gameDetector.sync(), 15000)
+
+  // The account: what purchased packs are tied to, and where scenes are backed up.
+  const sealed = (): void => {
+    if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows would not protect the account on this PC')
+  }
+  account = new Account(
+    path.join(app.getPath('userData'), 'account'),
+    {
+      seal: (text) => (sealed(), safeStorage.encryptString(text)),
+      unseal: (data) => safeStorage.decryptString(data)
+    },
+    (process.env.HYDRACAST_SITE || DEFAULT_SITE_URL).replace(/\/+$/, ''),
+    (url, init) => net.fetch(url, init)
+  )
+  vault = new Vault(
+    path.join(app.getPath('userData'), 'vault'),
+    {
+      seal: (key) => (sealed(), safeStorage.encryptString(key.toString('base64'))),
+      unseal: (data) => Buffer.from(safeStorage.decryptString(data), 'base64')
+    },
+    LICENCE_PUBLIC_KEY,
+    () => (account.userId ? { user: account.userId, device: account.deviceId } : null)
+  )
+  setVaultReader((file) => vault.read(file))
+
+  /** Asks the site again whether this account still owns what is kept here. */
+  const renewLicences = async (): Promise<void> => {
+    const renewed = await account.renewLicences(vault.packs())
+    if (!renewed) return
+    for (const [pack, signed] of Object.entries(renewed.licences)) vault.setLicence(pack, signed.licence, signed.signature)
+    for (const pack of renewed.revoked) vault.revoke(pack)
+    closeVault()
+  }
+  // Well inside the week a licence lasts, so a PC that is online stays licensed.
+  setInterval(() => void renewLicences(), 6 * 60 * 60 * 1000)
+  setTimeout(() => void renewLicences(), 20_000)
+
+  account.on('change', (state) => {
+    closeVault()
+    send('account-state', state)
+  })
+  account.on('signed-in', () => {
+    void (async () => {
+      await renewLicences()
+      // A PC that has nothing of its own yet takes the account's scenes;
+      // otherwise this PC's scenes are what the account is given.
+      const local = getConfig().studio
+      const untouched = local.scenes.length === 1 && local.scenes[0].sources.length === 0 && !local.draft
+      const cloud = untouched ? await account.pullStudio().catch(() => null) : null
+      if (cloud) {
+        const saved = saveStudio(ensureStudio(cloud.studio as Partial<StudioConfig>, local.enabled))
+        applyStudioChange(local, saved.studio)
+        send('config', saved)
+        log('success', 'studio', 'Your scenes were loaded from your account')
+      } else {
+        account.queueStudio(local)
+      }
+    })()
+  })
+  if (account.signedIn) setTimeout(() => account.queueStudio(getConfig().studio), 10_000)
+
+  gameWatcher = new FullscreenWatcher()
+  gameWatcher.on('log', (level: LogEntry['level'], message: string) => log(level, 'studio', message))
+
+  feed = new StudioFeed()
+  feed.on('log', (level: LogEntry['level'], message: string) => log(level, 'studio', message))
+  feed.on('exit', (expected: boolean) => {
+    send('studio-encode', 0)
+    if (expected || !feedWanted) return
+    feedFailures += 1
+    if (feedFailures >= 3) {
+      feedWanted = false
+      log('error', 'studio', 'The studio encoder keeps failing - check the encoder in Settings')
+      return
+    }
+    feedRestart = setTimeout(() => {
+      feedRestart = null
+      if (feedWanted) void startStudioFeed()
+    }, 2000)
+  })
+
   // Lets the viewer count spend a connected account's token instead of asking
   // the user for app credentials of their own.
   viewers.setTokenProvider(async (platformId) => {
@@ -165,9 +347,12 @@ async function bootServices(): Promise<void> {
     relays.setSource(ingest.localSourceUrl, state.fps)
     relays.setSourcePublishing(true)
     send('ingest-publish', true)
-    if (getConfig().settings.autoStartOnIngest) {
+    feedFailures = 0
+    // The studio only encodes because a broadcast asked it to, so its own
+    // publish must not be mistaken for an external encoder arriving.
+    if (getConfig().settings.autoStartOnIngest && !feedWanted) {
       log('info', 'relay', 'Encoder detected - auto-starting enabled destinations')
-      void startBroadcast()
+      void holdingFeed(startBroadcast)
     }
   })
   ingest.on('publish-stop', () => {
@@ -176,7 +361,12 @@ async function bootServices(): Promise<void> {
   })
 
   relays.on('log', (level: LogEntry['level'], message: string) => log(level, 'relay', message))
-  relays.on('status', () => send('snapshot', snapshot()))
+  relays.on('status', () => {
+    // Nothing is listening once the last destination has stopped or failed, so
+    // the studio stops encoding rather than burning a GPU for no one.
+    releaseIdleFeed()
+    send('snapshot', snapshot())
+  })
 
   chat.on('message', (message: ChatMessage) => send('chat-message', message))
   chat.on('activity', (event: ActivityEvent) => send('activity-event', event))
@@ -193,6 +383,7 @@ async function bootServices(): Promise<void> {
     // A newly connected account is what makes follower alerts possible.
     follows.sync(getConfig().platforms)
     kickFollows.sync(getConfig().platforms)
+    gameDetector.sync()
   })
 
   follows.on('log', (level: LogEntry['level'], message: string) => log(level, 'chat', message))
@@ -260,12 +451,119 @@ function applyPlatform(id: string, patch: Partial<Platform>): void {
   send('config', saved)
 }
 
+/** Starts the studio's encoder, if it is not already running. */
+async function startStudioFeed(): Promise<void> {
+  feedWanted = true
+  if (feed.running) return
+  const config = getConfig()
+  const encoder = await resolveFeedEncoder(config.settings, config.studio.encoder)
+  // Both may have changed while the encoder was being probed.
+  if (!feedWanted || feed.running) return
+
+  const { width, height, fps, videoBitrate } = config.studio
+  log('info', 'studio', `Encoding ${width}x${height} at ${fps} fps, ${videoBitrate}k (${encoder})`)
+  feed.start(
+    resolveFfmpeg(config.settings),
+    buildFeedArgs(config.studio, encoder, ingest.localSourceUrl)
+  )
+  feedGeneration += 1
+  send('studio-encode', feedGeneration)
+}
+
+async function stopStudioFeed(): Promise<void> {
+  // Not wanted means a stop has already run or is in flight: ending a
+  // broadcast reaches here twice, once directly and once as the last relay
+  // goes idle.
+  if (!feedWanted) return
+  feedWanted = false
+  if (feedRestart) clearTimeout(feedRestart)
+  feedRestart = null
+  send('studio-encode', 0)
+  await feed.stop()
+  log('info', 'studio', 'Studio encoder stopped')
+}
+
+/** Replaces the running encoder with a fresh one fed by a fresh recording. */
+async function restartStudioFeed(): Promise<void> {
+  if (!feedWanted) return
+  if (feedRestart) clearTimeout(feedRestart)
+  feedRestart = null
+  await feed.stop()
+  if (feedWanted) await startStudioFeed()
+}
+
+function waitForPublish(timeoutMs: number): Promise<boolean> {
+  if (ingest.getState().publishing) return Promise.resolve(true)
+  return new Promise((resolve) => {
+    const onStart = (): void => {
+      clearTimeout(timer)
+      resolve(true)
+    }
+    const timer = setTimeout(() => {
+      ingest.off('publish-start', onStart)
+      resolve(false)
+    }, timeoutMs)
+    ingest.once('publish-start', onStart)
+  })
+}
+
+/**
+ * In studio mode, gets the studio publishing before any relay is started.
+ *
+ * A relay that starts first finds nothing to pull, fails, and waits out a
+ * reconnect delay; starting the source first means destinations go live as soon
+ * as they are asked to. A no-op when Streamlabs or OBS is the source.
+ */
+async function bringStudioOnline(): Promise<void> {
+  if (!getConfig().studio.enabled) return
+  feedFailures = 0
+  await startStudioFeed()
+  if (!(await waitForPublish(15000))) {
+    log('warn', 'studio', 'The studio is slow to start - destinations will connect once it does')
+  }
+}
+
+/** Stops the studio encoding once no destination wants its output. */
+function releaseIdleFeed(): void {
+  if (feedWanted && !feedStarting && !relays.isAnyLive()) void stopStudioFeed()
+}
+
+/**
+ * Runs a start sequence without the idle check cutting in half-way: between
+ * the studio coming up and the first relay claiming it, nothing is live yet.
+ */
+async function holdingFeed(start: () => Promise<void>): Promise<void> {
+  feedStarting += 1
+  try {
+    await start()
+  } finally {
+    feedStarting -= 1
+    releaseIdleFeed()
+  }
+}
+
+/** Reacts to the studio being reconfigured. */
+function applyStudioChange(before: StudioConfig, after: StudioConfig): void {
+  if (before.enabled && !after.enabled) void stopStudioFeed()
+  const encodingChanged =
+    before.width !== after.width ||
+    before.height !== after.height ||
+    before.fps !== after.fps ||
+    before.videoBitrate !== after.videoBitrate ||
+    before.audioBitrate !== after.audioBitrate ||
+    before.encoder !== after.encoder
+  if (encodingChanged && feed.running) {
+    log('info', 'studio', 'Output settings changed - they apply the next time you go live')
+  }
+}
+
 async function startBroadcast(): Promise<void> {
+  await bringStudioOnline()
   const config = getConfig()
   const state = ingest.getState()
   relays.setSource(ingest.localSourceUrl, state.fps)
   relays.setSourcePublishing(state.publishing)
-  if (!state.publishing) {
+  if (!state.publishing && !config.studio.enabled) {
     log(
       'warn',
       'relay',
@@ -284,6 +582,7 @@ async function startBroadcast(): Promise<void> {
 
 async function stopBroadcast(): Promise<void> {
   await relays.stopAll()
+  await stopStudioFeed()
   sessionStartedAt = null
   log('info', 'relay', 'Broadcast stopped')
 }
@@ -302,6 +601,8 @@ function registerIpc(): void {
     kickFollows.sync(saved.platforms)
     chat.setBufferSize(saved.settings.chatBufferSize)
     chat.sync(saved.platforms)
+    applyStudioChange(previous.studio, saved.studio)
+    gameDetector.sync()
 
     const portsChanged =
       previous.settings.rtmpPort !== saved.settings.rtmpPort ||
@@ -373,9 +674,17 @@ function registerIpc(): void {
     return checks
   })
 
-  ipcMain.handle('relay:start', (_e, id: string) => relays.start(id))
+  ipcMain.handle('relay:start', (_e, id: string) =>
+    holdingFeed(async () => {
+      await bringStudioOnline()
+      const state = ingest.getState()
+      relays.setSource(ingest.localSourceUrl, state.fps)
+      relays.setSourcePublishing(state.publishing)
+      await relays.start(id)
+    })
+  )
   ipcMain.handle('relay:stop', (_e, id: string) => relays.stop(id))
-  ipcMain.handle('broadcast:start', () => startBroadcast())
+  ipcMain.handle('broadcast:start', () => holdingFeed(startBroadcast))
   ipcMain.handle('broadcast:stop', () => stopBroadcast())
 
   ipcMain.handle('auth:connect', async (_e, id: string) => {
@@ -508,8 +817,9 @@ function registerIpc(): void {
           let categoryId = ''
           let categoryName = ''
           if (patch.game) {
-            // First match wins. The alternative is a picker, and a command
-            // typed mid-stream is chosen precisely to avoid one.
+            // The category of that name, else the first match. The alternative
+            // is a picker, and a command typed mid-stream is chosen precisely
+            // to avoid one.
             const found = await searchCategories(platform, token, patch.game).catch(() => [])
             if (!found.length) {
               return {
@@ -518,8 +828,9 @@ function registerIpc(): void {
                 detail: `No ${platform.name} category matching "${patch.game}"`
               }
             }
-            categoryId = found[0].id
-            categoryName = found[0].name
+            const picked = matchCategory(patch.game, found)?.option ?? found[0]
+            categoryId = picked.id
+            categoryName = picked.name
           }
 
           return pushStreamInfo(platform, token, account.userId, account.scopes, {
@@ -530,9 +841,12 @@ function registerIpc(): void {
         })
       )
       logStreamInfo(results, platforms)
+      if (patch.game && results.some((r) => r.ok)) gameDetector.noteGame(patch.game)
       return results
     }
   )
+
+  ipcMain.on('game:decline', (_e, game: string) => gameDetector.decline(game))
 
   /**
    * Sends one composed message to the destinations the renderer resolved. It
@@ -580,6 +894,211 @@ function registerIpc(): void {
     return true
   })
 
+  /* ---------------------------------------------------------- studio ---*/
+
+  ipcMain.handle('studio:save', (_e, next: StudioConfig) => {
+    const before = getConfig().studio
+    const saved = saveStudio(next)
+    applyStudioChange(before, saved.studio)
+    // Saved here first, then sent to the account - and sent again until it arrives.
+    account.queueStudio(saved.studio)
+    return saved
+  })
+
+  /* --------------------------------------------------------- account ---*/
+
+  ipcMain.handle('account:state', () => account.state())
+  ipcMain.handle('account:sign-in', async () => {
+    try {
+      const link = await account.startSignIn(os.hostname())
+      void shell.openExternal(link.verifyUrl)
+      return { error: '' }
+    } catch (err) {
+      return { error: (err as Error).message }
+    }
+  })
+  ipcMain.on('account:cancel', () => account.cancelSignIn())
+  ipcMain.handle('account:sign-out', () => account.signOut())
+  ipcMain.handle('account:library', async () => {
+    try {
+      return { packs: await account.library(), error: '' }
+    } catch (err) {
+      return { packs: [], error: (err as Error).message }
+    }
+  })
+  /**
+   * Brings a pack from the library onto this PC. Its files go into the vault;
+   * the renderer is handed the pack's scenes and what their sources should
+   * point at, never the files themselves.
+   */
+  ipcMain.handle('account:install', async (_e, id: string) => {
+    try {
+      const delivered = await account.fetchPack(id)
+      const pack = readPack(JSON.parse(delivered.text))
+      if (typeof pack === 'string') throw new Error(pack)
+      const paths = vault.store(id, pack, delivered.licence, delivered.signature)
+      closeVault()
+      log('success', 'studio', `Added "${pack.name}" from your library`)
+      return { pack: withoutData(pack), paths, error: '' }
+    } catch (err) {
+      return { pack: null, paths: {}, error: (err as Error).message }
+    }
+  })
+
+  ipcMain.handle(
+    'studio:capture-sources',
+    async (_e, thumbnails: boolean): Promise<CaptureSource[]> => {
+      const sources = await desktopCapturer.getSources({
+        types: ['screen', 'window'],
+        // The compositor asks without thumbnails every few seconds to find a
+        // window that has gone missing; rendering one per window each time
+        // would cost far more than the lookup is worth.
+        thumbnailSize: thumbnails ? { width: 320, height: 180 } : { width: 0, height: 0 }
+      })
+      // Hydracast capturing itself is a hall of mirrors nobody asked for.
+      const own = mainWindow?.getMediaSourceId()
+      return sources
+        .filter((s) => s.id !== own)
+        .map((s) => {
+          const size = s.thumbnail.getSize()
+          return {
+            id: s.id,
+            name: s.name,
+            kind: s.id.startsWith('screen') ? 'display' : 'window',
+            thumbnail: thumbnails && !s.thumbnail.isEmpty() ? s.thumbnail.toDataURL() : '',
+            aspect: size.width > 0 && size.height > 0 ? size.width / size.height : 16 / 9
+          }
+        })
+    }
+  )
+
+  ipcMain.handle(
+    'studio:pick-files',
+    async (
+      _e,
+      of: 'image' | 'media' | 'text' | 'visual' | 'sound',
+      multiple: boolean
+    ): Promise<string[]> => {
+      const kinds = (prefix: string): string[] =>
+        Object.keys(MEDIA_TYPES).filter((ext) => MEDIA_TYPES[ext].startsWith(prefix))
+      const filters = {
+        image: { name: 'Images', extensions: Object.keys(IMAGE_TYPES) },
+        media: { name: 'Video and audio', extensions: Object.keys(MEDIA_TYPES) },
+        text: { name: 'Text', extensions: TEXT_TYPES },
+        visual: { name: 'Images and video', extensions: [...Object.keys(IMAGE_TYPES), ...kinds('video/')] },
+        sound: { name: 'Sound', extensions: kinds('audio/') }
+      }
+      const result = await dialog.showOpenDialog({
+        title: multiple ? 'Select files' : 'Select a file',
+        properties: multiple ? ['openFile', 'multiSelections'] : ['openFile'],
+        filters: [filters[of] ?? filters.image]
+      })
+      return result.canceled ? [] : result.filePaths
+    }
+  )
+
+  // Read here rather than loaded by path: the renderer runs from a dev server
+  // or an asar archive and can reach neither an arbitrary file on disk.
+  ipcMain.handle('studio:read-image', (_e, file: string) => readImage(file))
+  ipcMain.handle('studio:read-text', (_e, file: string) => readText(file))
+  ipcMain.handle('studio:media-url', (_e, file: string) => mediaUrl(file))
+
+  /** The window a game capture in auto or fullscreen mode should follow. */
+  ipcMain.handle('studio:game-window', () => {
+    const found = gameWatcher.current()
+    return found ? { id: `window:${found.hwnd}:0`, name: found.title } : null
+  })
+
+  ipcMain.handle('studio:browser-open', (_e, key: string, options: BrowserSourceOptions) => {
+    browserSources.open(key, options)
+    return true
+  })
+  ipcMain.on('studio:browser-close', (_e, key: string) => browserSources.close(key))
+  ipcMain.on('studio:browser-reload', (_e, key: string) => browserSources.reload(key))
+  ipcMain.on('studio:browser-mute', (_e, key: string, muted: boolean) =>
+    browserSources.setMuted(key, muted)
+  )
+
+  /* ----------------------------------------------------------- packs ---*/
+
+  ipcMain.handle(
+    'pack:export',
+    async (
+      _e,
+      pack: Pack,
+      files: Record<string, string>
+    ): Promise<{ file: string; missing: string[]; error: string } | null> => {
+      const name = pack.name.replace(/[^\w\- ]+/g, '').trim() || 'pack'
+      const result = await dialog.showSaveDialog({
+        title: 'Export a pack',
+        defaultPath: `${name}.${PACK_EXTENSION}`,
+        filters: [{ name: 'Hydracast pack', extensions: [PACK_EXTENSION] }]
+      })
+      if (result.canceled || !result.filePath) return null
+      try {
+        const { missing } = await writePack(result.filePath, pack, files)
+        log('success', 'studio', `Exported "${pack.name}" to ${result.filePath}`)
+        return { file: result.filePath, missing, error: '' }
+      } catch (err) {
+        return { file: '', missing: [], error: (err as Error).message }
+      }
+    }
+  )
+
+  ipcMain.handle('pack:open', async (): Promise<(OpenedPack & { error: string }) | { error: string } | null> => {
+    const result = await dialog.showOpenDialog({
+      title: 'Import a pack',
+      properties: ['openFile'],
+      filters: [{ name: 'Hydracast pack', extensions: [PACK_EXTENSION] }]
+    })
+    if (result.canceled || !result.filePaths[0]) return null
+    try {
+      return { ...(await openPack(result.filePaths[0])), error: '' }
+    } catch (err) {
+      return { error: (err as Error).message }
+    }
+  })
+
+  ipcMain.handle('pack:install', async (_e, ticket: string) => {
+    try {
+      const paths = await installPackFiles(ticket, path.join(app.getPath('userData'), 'packs'))
+      return { paths, error: '' }
+    } catch (err) {
+      return { paths: {}, error: (err as Error).message }
+    }
+  })
+  ipcMain.on('pack:discard', (_e, ticket: string) => discardPack(ticket))
+
+  ipcMain.handle('studio:output-devices', () => outputCapture.list())
+  // A failure travels back as a value: an error thrown across IPC arrives
+  // wrapped in Electron's own preamble, which is no use in a tooltip.
+  ipcMain.handle('studio:output-open', (_e, deviceId: string) =>
+    outputCapture.open(deviceId).then(
+      (rate) => ({ rate, error: '' }),
+      (err: Error) => ({ rate: 0, error: err.message })
+    )
+  )
+  ipcMain.on('studio:output-close', (_e, deviceId: string) => outputCapture.close(deviceId))
+
+  ipcMain.on('studio:chunk', (_e, generation: number, chunk: ArrayBuffer) => {
+    if (generation === feedGeneration) feed.write(Buffer.from(chunk))
+  })
+
+  /**
+   * The renderer asks for this when its recorder cannot continue - or when it
+   * has just loaded and found a broadcast already running, which leaves the
+   * encoder waiting on a recording that no longer exists.
+   */
+  ipcMain.handle('studio:restart', async (_e, reason?: string) => {
+    if (reason) log('warn', 'studio', reason)
+    await restartStudioFeed()
+    return true
+  })
+
+  ipcMain.on('studio:log', (_e, level: LogEntry['level'], message: string) =>
+    log(level, 'studio', message)
+  )
+
   ipcMain.handle('system:encoders', () => detectEncoders(getConfig().settings))
   ipcMain.handle('system:ffmpeg-path', () => resolveFfmpeg(getConfig().settings))
   ipcMain.handle('system:pick-ffmpeg', async () => {
@@ -601,6 +1120,24 @@ function registerIpc(): void {
   ipcMain.on('window:close', () => mainWindow?.close())
 }
 
+// The studio keeps drawing and mixing with the window minimised or hidden
+// behind a game. Occlusion tracking would stop its frames, and the autoplay
+// policy would hold the audio mixer suspended until the first click.
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion')
+app.commandLine.appendSwitch('disable-renderer-backgrounding')
+app.commandLine.appendSwitch('disable-background-timer-throttling')
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
+
+// Local media files reach the renderer through a scheme of their own. It has
+// to be declared before the app is ready, and as CORS-enabled so that video
+// frames drawn from it do not taint the studio canvas.
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: MEDIA_SCHEME,
+    privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true }
+  }
+])
+
 // A second instance would fight over the RTMP port.
 const gotLock = app.requestSingleInstanceLock()
 if (!gotLock) {
@@ -614,6 +1151,7 @@ if (!gotLock) {
   })
 
   void app.whenReady().then(async () => {
+    protocol.handle(MEDIA_SCHEME, serveMedia)
     initConfig()
     registerIpc()
     createWindow()
@@ -635,5 +1173,11 @@ app.on('before-quit', async () => {
   auth?.dispose()
   viewers?.dispose()
   relays?.dispose()
+  feed?.dispose()
+  browserSources?.dispose()
+  gameWatcher?.stop()
+  gameDetector?.stop()
+  account?.dispose()
+  outputCapture?.stop()
   await ingest?.stop()
 })

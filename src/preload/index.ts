@@ -15,6 +15,16 @@ import type {
   StreamInfoPatch,
   StreamInfoResult
 } from '@shared/types'
+import type { GameSuggestion } from '@shared/gamematch'
+import type { Pack } from '@shared/pack'
+import type { AccountState, LibraryPack } from '@shared/site'
+import type {
+  AudioDevice,
+  BrowserFrame,
+  BrowserSourceOptions,
+  CaptureSource,
+  StudioConfig
+} from '@shared/studio'
 
 const api = {
   getConfig: (): Promise<AppConfig> => ipcRenderer.invoke('config:get'),
@@ -50,6 +60,15 @@ const api = {
   applyStreamInfo: (patch: StreamInfoPatch): Promise<StreamInfoResult[]> =>
     ipcRenderer.invoke('stream-info:apply-all', patch),
 
+  /** A game came to the front that the destinations are not set to. */
+  onGameSuggestion: (cb: (suggestion: GameSuggestion) => void): (() => void) => {
+    const handler = (_e: unknown, suggestion: GameSuggestion): void => cb(suggestion)
+    ipcRenderer.on('game-suggestion', handler)
+    return () => ipcRenderer.removeListener('game-suggestion', handler)
+  },
+  /** Turns a suggestion down, so the same game is not offered again this run. */
+  declineGame: (game: string): void => ipcRenderer.send('game:decline', game),
+
   setStreamInfo: (platformIds: string[], info: StreamInfo): Promise<StreamInfoResult[]> =>
     ipcRenderer.invoke('stream-info:set', platformIds, info),
 
@@ -64,6 +83,88 @@ const api = {
   getIngestInfo: (): Promise<{ ingestUrl: string; streamKey: string; previewUrl: string }> =>
     ipcRenderer.invoke('ingest:info'),
   restartIngest: (): Promise<boolean> => ipcRenderer.invoke('ingest:restart'),
+
+  saveStudio: (studio: StudioConfig): Promise<AppConfig> =>
+    ipcRenderer.invoke('studio:save', studio),
+  listCaptureSources: (thumbnails: boolean): Promise<CaptureSource[]> =>
+    ipcRenderer.invoke('studio:capture-sources', thumbnails),
+  pickFiles: (
+    of: 'image' | 'media' | 'text' | 'visual' | 'sound',
+    multiple: boolean
+  ): Promise<string[]> =>
+    ipcRenderer.invoke('studio:pick-files', of, multiple),
+  readImage: (file: string): Promise<string | null> =>
+    ipcRenderer.invoke('studio:read-image', file),
+  readText: (file: string): Promise<string | null> => ipcRenderer.invoke('studio:read-text', file),
+  mediaUrl: (file: string): Promise<string> => ipcRenderer.invoke('studio:media-url', file),
+  /** The fullscreen window a game capture should follow, if there is one. */
+  findGameWindow: (): Promise<{ id: string; name: string } | null> =>
+    ipcRenderer.invoke('studio:game-window'),
+  openBrowserSource: (key: string, options: BrowserSourceOptions): Promise<boolean> =>
+    ipcRenderer.invoke('studio:browser-open', key, options),
+  closeBrowserSource: (key: string): void => ipcRenderer.send('studio:browser-close', key),
+  reloadBrowserSource: (key: string): void => ipcRenderer.send('studio:browser-reload', key),
+  muteBrowserSource: (key: string, muted: boolean): void =>
+    ipcRenderer.send('studio:browser-mute', key, muted),
+  onBrowserFrame: (cb: (frame: BrowserFrame) => void): (() => void) => {
+    const handler = (_e: unknown, frame: BrowserFrame): void => cb(frame)
+    ipcRenderer.on('studio-browser-frame', handler)
+    return () => ipcRenderer.removeListener('studio-browser-frame', handler)
+  },
+  /** Asks where to save, then writes the pack with its files inside. Null if cancelled. */
+  exportPack: (
+    pack: Pack,
+    files: Record<string, string>
+  ): Promise<{ file: string; missing: string[]; error: string } | null> =>
+    ipcRenderer.invoke('pack:export', pack, files),
+  /** Asks for a pack file and reads it. Null if cancelled. */
+  openPack: (): Promise<{ ticket?: string; pack?: Pack; bytes?: number; error: string } | null> =>
+    ipcRenderer.invoke('pack:open'),
+  /** Writes an opened pack's files to disk; answers with where each one went. */
+  installPack: (ticket: string): Promise<{ paths: Record<string, string>; error: string }> =>
+    ipcRenderer.invoke('pack:install', ticket),
+  discardPack: (ticket: string): void => ipcRenderer.send('pack:discard', ticket),
+
+  getAccount: (): Promise<AccountState> => ipcRenderer.invoke('account:state'),
+  /** Shows a code and opens the site to confirm it; the state says when it is done. */
+  signInAccount: (): Promise<{ error: string }> => ipcRenderer.invoke('account:sign-in'),
+  cancelAccountSignIn: (): void => ipcRenderer.send('account:cancel'),
+  signOutAccount: (): Promise<void> => ipcRenderer.invoke('account:sign-out'),
+  /** The packs the account owns. */
+  getLibrary: (): Promise<{ packs: LibraryPack[]; error: string }> => ipcRenderer.invoke('account:library'),
+  /** Fetches an owned pack into the vault; answers with its scenes and where its files are. */
+  installLibraryPack: (id: string): Promise<{ pack: Pack | null; paths: Record<string, string>; error: string }> =>
+    ipcRenderer.invoke('account:install', id),
+  onAccount: (cb: (state: AccountState) => void): (() => void) => {
+    const handler = (_e: unknown, state: AccountState): void => cb(state)
+    ipcRenderer.on('account-state', handler)
+    return () => ipcRenderer.removeListener('account-state', handler)
+  },
+
+  /** The PC's output devices, the default one first. */
+  listOutputDevices: (): Promise<AudioDevice[]> => ipcRenderer.invoke('studio:output-devices'),
+  /** Starts capturing what an output device plays; answers with its sample rate. */
+  openOutputCapture: (deviceId: string): Promise<{ rate: number; error: string }> =>
+    ipcRenderer.invoke('studio:output-open', deviceId),
+  closeOutputCapture: (deviceId: string): void => ipcRenderer.send('studio:output-close', deviceId),
+  /** Stereo float32 frames from a captured output device. */
+  onOutputData: (cb: (deviceId: string, data: Uint8Array) => void): (() => void) => {
+    const handler = (_e: unknown, deviceId: string, data: Uint8Array): void => cb(deviceId, data)
+    ipcRenderer.on('studio-output-data', handler)
+    return () => ipcRenderer.removeListener('studio-output-data', handler)
+  },
+  onOutputEnd: (cb: (deviceId: string, detail: string) => void): (() => void) => {
+    const handler = (_e: unknown, deviceId: string, detail: string): void => cb(deviceId, detail)
+    ipcRenderer.on('studio-output-end', handler)
+    return () => ipcRenderer.removeListener('studio-output-end', handler)
+  },
+  /** Hands one piece of the studio recording to the encoder. */
+  sendStudioChunk: (generation: number, chunk: ArrayBuffer): void =>
+    ipcRenderer.send('studio:chunk', generation, chunk),
+  restartStudio: (reason?: string): Promise<boolean> =>
+    ipcRenderer.invoke('studio:restart', reason),
+  studioLog: (level: LogEntry['level'], message: string): void =>
+    ipcRenderer.send('studio:log', level, message),
 
   detectEncoders: (): Promise<string[]> => ipcRenderer.invoke('system:encoders'),
   getFfmpegPath: (): Promise<string> => ipcRenderer.invoke('system:ffmpeg-path'),
@@ -98,6 +199,12 @@ const api = {
     const handler = (_e: unknown, publishing: boolean): void => cb(publishing)
     ipcRenderer.on('ingest-publish', handler)
     return () => ipcRenderer.removeListener('ingest-publish', handler)
+  },
+  /** A generation above zero means "start recording"; zero means stop. */
+  onStudioEncode: (cb: (generation: number) => void): (() => void) => {
+    const handler = (_e: unknown, generation: number): void => cb(generation)
+    ipcRenderer.on('studio-encode', handler)
+    return () => ipcRenderer.removeListener('studio-encode', handler)
   },
   onConfig: (cb: (c: AppConfig) => void): (() => void) => {
     const handler = (_e: unknown, c: AppConfig): void => cb(c)

@@ -1,0 +1,49 @@
+name = "hydracast-site"
+main = "src/index.ts"
+compatibility_date = "2026-09-05"
+
+# The site is the landing page, so it answers on the bare domain.
+routes = [{ pattern = "hydracast.space", custom_domain = true }]
+
+# Client ids and secrets for Twitch, Google and Kick are deliberately NOT here.
+# They are set with `wrangler secret put`; a provider with none set simply does
+# not appear on the sign-in page. See README.md.
+
+[vars]
+# Site user ids allowed to review uploads, comma-separated. Yours is shown on
+# the Account page once you have signed in.
+ADMIN_USER_IDS = ""
+# Largest pack accepted, in MB. The Worker reads a pack whole to check it, so
+# this is bounded by its memory rather than by storage.
+MAX_PACK_MB = "25"
+# The site's share of each sale, and tax held back from it, as percentages of
+# the price. PayPal's own fee comes off first; the seller gets what is left.
+COMMISSION_PERCENT = "10"
+TAX_PERCENT = "0"
+CURRENCY = "USD"
+PAYPAL_ENV = "sandbox"
+# Where "Download" goes. Empty serves releases/Hydracast-Setup.exe from the bucket below.
+DOWNLOAD_URL = ""
+
+# Accounts, sessions and the catalogue. Create it once with
+# `wrangler d1 create hydracast-site` and paste the id it prints.
+[[d1_databases]]
+binding = "DB"
+database_name = "hydracast-site"
+database_id = "fc79551d-dce0-4c95-b9d8-d465c1e3b067"
+migrations_dir = "migrations"
+
+# The pack files and their preview images. Create it once with
+# `wrangler r2 bucket create hydracast-packs`.
+# Switched off until Cloudflare lets the account use R2 (error 10136 on deploy,
+# 2026-10-02). The site runs without it; uncomment these three lines and deploy
+# again once a file can be uploaded to the bucket in the dashboard.
+# [[r2_buckets]]
+# binding = "PACKS"
+# bucket_name = "hydracast-packs"
+
+# Selling. PAYPAL_CLIENT_ID and PAYPAL_CLIENT_SECRET are secrets
+# (`wrangler secret put`); until both are set every pack is free.
+# PAYPAL_ENV = "live" takes real money - anything else is PayPal's sandbox.
+# LICENSE_PRIVATE_KEY is a secret too: it signs the licences paid packs are
+# delivered with, and its public half is built into the app (src/shared/site.ts).

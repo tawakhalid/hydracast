@@ -11,6 +11,8 @@ import {
   PLATFORM_PRESETS,
   PlatformKind
 } from '@shared/types'
+import { DEFAULT_STUDIO, ensureStudio } from '@shared/studio'
+import type { StudioConfig } from '@shared/studio'
 
 let configPath = ''
 let cache: AppConfig | null = null
@@ -33,7 +35,8 @@ function makePlatform(kind: PlatformKind, enabled = false): Platform {
 function defaultConfig(): AppConfig {
   return {
     settings: { ...DEFAULT_SETTINGS },
-    platforms: [makePlatform('twitch'), makePlatform('youtube')]
+    platforms: [makePlatform('twitch'), makePlatform('youtube')],
+    studio: structuredClone(DEFAULT_STUDIO)
   }
 }
 
@@ -61,7 +64,10 @@ function migrate(raw: Partial<AppConfig>): AppConfig {
     chat: { ...(p.chat ?? {}), enabled: p.chat?.enabled ?? true },
     viewers: { ...(p.viewers ?? {}) }
   }))
-  return { settings, platforms }
+  // A file written before the studio existed belongs to someone already
+  // streaming through Streamlabs or OBS, so the studio arrives switched off.
+  const studio = ensureStudio(raw.studio, false)
+  return { settings, platforms, studio }
 }
 
 export function initConfig(): AppConfig {
@@ -106,6 +112,11 @@ export function addPlatform(kind: PlatformKind): AppConfig {
   const cfg = getConfig()
   cfg.platforms = [...cfg.platforms, makePlatform(kind)]
   return saveConfig(cfg)
+}
+
+export function saveStudio(studio: StudioConfig): AppConfig {
+  const cfg = getConfig()
+  return saveConfig({ ...cfg, studio })
 }
 
 export function removePlatform(id: string): AppConfig {

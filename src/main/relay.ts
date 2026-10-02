@@ -79,6 +79,43 @@ function encoderName(platform: Platform): string {
 }
 
 /**
+ * Constant-bitrate H.264 settings for one encoder, shared by the relays and by
+ * the studio's own encoder so both produce what the platforms expect: a flat
+ * rate and a keyframe exactly every `gop` frames.
+ */
+export function encoderArgs(enc: string, bitrate: number, bufsize: number, gop: number): string[] {
+  const args: string[] = ['-c:v', enc]
+
+  if (enc === 'libx264') {
+    args.push('-preset', 'veryfast', '-profile:v', 'high', '-pix_fmt', 'yuv420p')
+    // nal-hrd cbr keeps the muxed rate flat, which platforms prefer.
+    args.push('-x264-params', `nal-hrd=cbr:keyint=${gop}:min-keyint=${gop}:scenecut=0`)
+  } else if (enc === 'h264_nvenc') {
+    args.push('-preset', 'p4', '-tune', 'll', '-rc', 'cbr', '-profile:v', 'high')
+  } else if (enc === 'h264_qsv') {
+    args.push('-preset', 'veryfast', '-profile:v', 'high')
+  } else if (enc === 'h264_amf') {
+    args.push('-quality', 'speed', '-rc', 'cbr', '-profile:v', 'high')
+  }
+
+  args.push(
+    '-b:v',
+    `${bitrate}k`,
+    '-maxrate',
+    `${bitrate}k`,
+    '-minrate',
+    `${bitrate}k`,
+    '-bufsize',
+    `${bufsize}k`,
+    '-g',
+    String(gop),
+    '-keyint_min',
+    String(gop)
+  )
+  return args
+}
+
+/**
  * Builds the ffmpeg command for one destination.
  *
  * `copy` mode remuxes only - no CPU cost, and the destination receives exactly
@@ -111,34 +148,7 @@ export function buildArgs(platform: Platform, sourceUrl: string, sourceFps: numb
     const fps = v.fps > 0 ? v.fps : sourceFps > 0 ? Math.round(sourceFps) : 30
     const gop = Math.max(1, Math.round(fps * (v.keyframeInterval || 2)))
 
-    args.push('-c:v', enc)
-
-    if (enc === 'libx264') {
-      args.push('-preset', 'veryfast', '-profile:v', 'high', '-pix_fmt', 'yuv420p')
-      // nal-hrd cbr keeps the muxed rate flat, which platforms prefer.
-      args.push('-x264-params', `nal-hrd=cbr:keyint=${gop}:min-keyint=${gop}:scenecut=0`)
-    } else if (enc === 'h264_nvenc') {
-      args.push('-preset', 'p4', '-tune', 'll', '-rc', 'cbr', '-profile:v', 'high')
-    } else if (enc === 'h264_qsv') {
-      args.push('-preset', 'veryfast', '-profile:v', 'high')
-    } else if (enc === 'h264_amf') {
-      args.push('-quality', 'speed', '-rc', 'cbr', '-profile:v', 'high')
-    }
-
-    args.push(
-      '-b:v',
-      `${bitrate}k`,
-      '-maxrate',
-      `${bitrate}k`,
-      '-minrate',
-      `${bitrate}k`,
-      '-bufsize',
-      `${bufsize}k`,
-      '-g',
-      String(gop),
-      '-keyint_min',
-      String(gop)
-    )
+    args.push(...encoderArgs(enc, bitrate, bufsize, gop))
 
     const filters: string[] = []
     if (v.scale.trim()) {
@@ -415,7 +425,7 @@ export class RelayManager extends EventEmitter {
             return
           }
           this.setStatus(relay, 'reconnecting', 'Waiting for the encoder')
-          this.emit('log', 'info', `${platform.name}: waiting for Streamlabs to publish`)
+          this.emit('log', 'info', `${platform.name}: waiting for the encoder to publish`)
           relay.reconnectTimer = setTimeout(
             () => void this.launch(platformId),
             Math.max(1, this.settings.reconnectDelay) * 1000
@@ -503,7 +513,7 @@ export class RelayManager extends EventEmitter {
           this.emit(
             'log',
             'info',
-            `${name}: connected, waiting for Streamlabs to publish - this relay will start on its own`
+            `${name}: connected, waiting for the encoder to publish - this relay will start on its own`
           )
           waited = -1
         }

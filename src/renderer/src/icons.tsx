@@ -235,7 +235,40 @@ export const ChevronIcon = ({ size = 16 }: IconProps) => (
   </svg>
 )
 
-export const RefreshIcon = ({ size = 15 }: IconProps) => (
+export const UserIcon = ({ size = 19 }: IconProps) => (
+  <svg {...base(size)}>
+    <circle cx="12" cy="8" r="4" />
+    <path d="M4 21a8 8 0 0 1 16 0" />
+  </svg>
+)
+
+export const ImportIcon = ({ size = 15 }: IconProps) => (
+  <svg {...base(size)}>
+    <path d="M12 3v12M7 10l5 5 5-5M4 19h16" />
+  </svg>
+)
+
+export const ExportIcon = ({ size = 15 }: IconProps) => (
+  <svg {...base(size)}>
+    <path d="M12 15V3M7 8l5-5 5 5M4 19h16" />
+  </svg>
+)
+
+export const FolderIcon = ({ size = 15 }: IconProps) => (
+  <svg {...base(size)}>
+    <path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+  </svg>
+)
+
+export const SlidersIcon = ({ size = 15 }: IconProps) => (
+  <svg {...base(size)}>
+    <path d="M4 7h9M17 7h3M4 17h3M11 17h9" />
+    <circle cx="15" cy="7" r="2" />
+    <circle cx="9" cy="17" r="2" />
+  </svg>
+)
+
+export const RefreshIcon =({ size = 15 }: IconProps) => (
   <svg {...base(size)}>
     <path d="M21 12a9 9 0 1 1-2.6-6.4M21 3v6h-6" />
   </svg>
@@ -263,5 +296,144 @@ export const CheckIcon = ({ size = 13 }: IconProps) => (
 export const AlertIcon = ({ size = 15 }: IconProps) => (
   <svg {...base(size)}>
     <path d="M12 9v4M12 17h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" />
+  </svg>
+)
+
+/* ---------------- Studio icons ---------------- */
+
+export const MonitorIcon = ({ size = 15 }: IconProps) => (
+  <svg {...base(size)}>
+    <rect x="2.5" y="4" width="19" height="13" rx="2" />
+    <path d="M8 21h8M12 17v4" />
+  </svg>
+)
+
+export const WindowIcon = ({ size = 15 }: IconProps) => (
+  <svg {...base(size)}>
+    <rect x="3" y="4" width="18" height="16" rx="2.5" />
+    <path d="M3 9h18M6.5 6.5h.01M9.5 6.5h.01" />
+  </svg>
+)
+
+export const CameraIcon = ({ size = 15 }: IconProps) => (
+  <svg {...base(size)}>
+    <rect x="2.5" y="6" width="13" height="12" rx="2.5" />
+    <path d="m15.5 10.5 6-3.5v10l-6-3.5" />
+  </svg>
+)
+
+export const ImageIcon = ({ size = 15 }: IconProps) => (
+  <svg {...base(size)}>
+    <rect x="3" y="4" width="18" height="16" rx="2.5" />
+    <circle cx="8.5" cy="9.5" r="1.5" />
+    <path d="m21 15-4.5-4.5L7 20" />
+  </svg>
+)
+
+export const TextIcon = ({ size = 15 }: IconProps) => (
+  <svg {...base(size)}>
+    <path d="M5 6V4h14v2M12 4v16M9 20h6" />
+  </svg>
+)
+
+export const ColorIcon = ({ size = 15 }: IconProps) => (
+  <svg {...base(size)}>
+    <path d="M12 3s6 6.2 6 10.5a6 6 0 0 1-12 0C6 9.2 12 3 12 3z" />
+  </svg>
+)
+
+export const LockIcon = ({ size = 15 }: IconProps) => (
+  <svg {...base(size)}>
+    <rect x="4.5" y="10.5" width="15" height="10" rx="2.5" />
+    <path d="M8 10.500V7.500a4 4 0 0 1 8 0v3" />
+  </svg>
+)
+
+export const UnlockIcon = ({ size = 15 }: IconProps) => (
+  <svg {...base(size)}>
+    <rect x="4.5" y="10.5" width="15" height="10" rx="2.5" />
+    <path d="M8 10.500V7.500a4 4 0 0 1 7.6-1.7" />
+  </svg>
+)
+
+export const ArrowUpIcon = ({ size = 15 }: IconProps) => (
+  <svg {...base(size)}>
+    <path d="M12 19V5M6 11l6-6 6 6" />
+  </svg>
+)
+
+export const ArrowDownIcon = ({ size = 15 }: IconProps) => (
+  <svg {...base(size)}>
+    <path d="M12 5v14M6 13l6 6 6-6" />
+  </svg>
+)
+
+export const FitIcon = ({ size = 15 }: IconProps) => (
+  <svg {...base(size)}>
+    <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />
+  </svg>
+)
+
+export const MicIcon = ({ size = 15 }: IconProps) => (
+  <svg {...base(size)}>
+    <rect x="9" y="3" width="6" height="11" rx="3" />
+    <path d="M5.5 11.500a6.5 6.5 0 0 0 13 0M12 18v3" />
+  </svg>
+)
+
+export const SpeakerIcon = ({ size = 15 }: IconProps) => (
+  <svg {...base(size)}>
+    <path d="M4 9.500v5h3.500L12 18.500v-13L7.5 9.500H4z" />
+    <path d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.500a7.8 7.8 0 0 1 0 11" />
+  </svg>
+)
+
+export const MutedIcon = ({ size = 15 }: IconProps) => (
+  <svg {...base(size)}>
+    <path d="M4 9.500v5h3.500L12 18.500v-13L7.5 9.500H4z" />
+    <path d="m16 9.5 5 5M21 9.500l-5 5" />
+  </svg>
+)
+
+export const LayersIcon = ({ size = 15 }: IconProps) => (
+  <svg {...base(size)}>
+    <path d="m12 3 9 5-9 5-9-5 9-5z" />
+    <path d="m3 13 9 5 9-5" />
+  </svg>
+)
+
+export const GamepadIcon = ({ size = 15 }: IconProps) => (
+  <svg {...base(size)}>
+    <path d="M7 7h10a5 5 0 0 1 5 5v2.5a3 3 0 0 1-5.4 1.8L15.5 15h-7l-1.1 1.3A3 3 0 0 1 2 14.5V12a5 5 0 0 1 5-5z" />
+    <path d="M7 10v3M5.5 11.5h3M16 10.5h.01M18 12.5h.01" />
+  </svg>
+)
+
+export const FilmIcon = ({ size = 15 }: IconProps) => (
+  <svg {...base(size)}>
+    <rect x="3" y="4" width="18" height="16" rx="2.5" />
+    <path d="m10 9 5 3-5 3V9z" />
+  </svg>
+)
+
+export const SlidesIcon = ({ size = 15 }: IconProps) => (
+  <svg {...base(size)}>
+    <rect x="6.5" y="6.5" width="14.5" height="12.5" rx="2" />
+    <path d="M3 15.5V7a2.5 2.5 0 0 1 2.5-2.5H16" />
+    <path d="m21 15-3.5-3.5L11 18" />
+  </svg>
+)
+
+export const GlobeIcon = ({ size = 15 }: IconProps) => (
+  <svg {...base(size)}>
+    <circle cx="12" cy="12" r="9" />
+    <path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18" />
+  </svg>
+)
+
+export const ClockIcon = ({ size = 15 }: IconProps) => (
+  <svg {...base(size)}>
+    <circle cx="12" cy="12" r="9" />
+    <path d="M12 7v5l3 2" />
   </svg>
 )

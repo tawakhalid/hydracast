@@ -1,13 +1,13 @@
 {
   "name": "hydracast",
-  "version": "1.2.6",
-  "description": "Hydracast - free multi-platform live broadcast relay for Streamlabs / OBS",
+  "version": "2.0.0",
+  "description": "Hydracast - free multi-platform live broadcast studio and relay",
   "main": "./out/main/index.js",
   "author": {
     "name": "Khalid Tawabini",
     "email": "tawakhalid@gmail.com"
   },
-  "license": "MIT",
+  "license": "UNLICENSED",
   "private": true,
   "scripts": {
     "dev": "electron-vite dev",
@@ -17,9 +17,14 @@
     "dist": "electron-vite build && electron-builder --win --publish never",
     "dist:portable": "electron-vite build && electron-builder --win portable --publish never",
     "test": "npm run test:ci && npm run test:pipeline",
-    "test:ci": "npm run test:layout && npm run test:kick && npm run test:activity && npm run test:viewers && npm run test:auth && npm run test:kick-auth",
+    "test:ci": "npm run test:layout && npm run test:studio && npm run test:gamematch && npm run test:packs && npm run test:account && npm run test:kick && npm run test:activity && npm run test:viewers && npm run test:auth && npm run test:kick-auth",
     "test:activity": "esbuild test/activity.test.ts --bundle --platform=node --format=cjs --outfile=test/.activity.cjs --alias:electron=./test/electron-stub.js --alias:@shared=./src/shared && node test/.activity.cjs",
     "test:stacking": "electron test/stacking.test.js",
+    "test:studio": "esbuild test/studio.test.ts --bundle --platform=node --format=cjs --outfile=test/.studio.cjs --alias:@shared=./src/shared && node test/.studio.cjs",
+    "test:studio-feed": "esbuild test/studio-feed.test.ts --bundle --platform=node --format=cjs --outfile=test/.studio-feed.cjs --external:electron --external:node-media-server --alias:@shared=./src/shared && esbuild test/studio-feed.page.ts --bundle --platform=browser --format=iife --outfile=test/.studio-feed.page.cjs --external:electron --alias:@shared=./src/shared && electron test/.studio-feed.cjs",
+    "test:gamematch": "esbuild test/gamematch.test.ts --bundle --platform=node --format=cjs --outfile=test/.gamematch.cjs --alias:electron=./test/electron-stub.js --alias:@shared=./src/shared && node test/.gamematch.cjs",
+    "test:packs": "esbuild test/packs.test.ts --bundle --platform=node --format=cjs --outfile=test/.packs.cjs --alias:electron=./test/electron-stub.js --alias:@shared=./src/shared && node test/.packs.cjs",
+    "test:account": "esbuild test/account.test.ts --bundle --platform=node --format=cjs --outfile=test/.account.cjs --alias:electron=./test/electron-stub.js --alias:@shared=./src/shared && node test/.account.cjs",
     "test:layout": "esbuild test/layout.test.ts --bundle --platform=node --format=cjs --outfile=test/.layout.cjs --alias:@shared=./src/shared && node test/.layout.cjs",
     "test:viewers": "esbuild test/viewers.test.ts --bundle --platform=node --format=cjs --outfile=test/.viewers.cjs --alias:electron=./test/electron-stub.js --alias:@shared=./src/shared && node test/.viewers.cjs",
     "test:kick": "esbuild test/kick.test.ts --bundle --platform=node --format=cjs --outfile=test/.kick.cjs --alias:electron=./test/electron-stub.js --alias:@shared=./src/shared && node test/.kick.cjs",

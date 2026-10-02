@@ -1,0 +1,21 @@
+{
+  "name": "hydracast-site",
+  "version": "1.0.0",
+  "private": true,
+  "description": "The Hydracast pack library: where streamers find scene packs and creators publish them.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "tail": "wrangler tail",
+    "typecheck": "tsc --noEmit",
+    "db:local": "wrangler d1 migrations apply hydracast-site --local",
+    "db:remote": "wrangler d1 migrations apply hydracast-site --remote",
+    "test": "esbuild src/index.ts --bundle --format=esm --platform=neutral --main-fields=module,main --outfile=test/.worker.mjs --log-level=warning && node test/site.test.mjs && node test/shop.test.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250109.0",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.7.2",
+    "wrangler": "^3.99.0"
+  }
+}

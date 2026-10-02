@@ -44,7 +44,7 @@ export default function PanelFrame({
     <motion.div
       layout
       ref={frameRef}
-      className={`panel panel-frame ${panel.collapsed ? 'collapsed' : ''} ${
+      className={`panel panel-frame panel-${panel.id} ${panel.collapsed ? 'collapsed' : ''} ${
         editing ? 'editing' : ''
       } ${dragging ? 'dragging' : ''}`}
       // A collapsed panel shrinks to its title bar; an expanded one takes its

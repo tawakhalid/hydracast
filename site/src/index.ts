@@ -1,0 +1,1394 @@
+/**
+ * The Hydracast pack library.
+ *
+ * Streamers browse and download packs; anyone signed in can publish one, and
+ * nothing is listed until it has been approved. One Worker serves the pages,
+ * keeps accounts and the catalogue in D1, and the pack files in R2.
+ *
+ * A pack is checked here with the same code Hydracast installs it with, so
+ * what the site lists is what the app will accept.
+ */
+import { PACK_EXTENSION, readPack } from '../../src/shared/pack'
+import type { Pack } from '../../src/shared/pack'
+import type { ProviderName } from './auth'
+import {
+  beginOAuth,
+  checkPassword,
+  cleanName,
+  clearFailures,
+  clearOAuthCookie,
+  currentViewer,
+  enabledProviders,
+  endSession,
+  finishOAuth,
+  hashPassword,
+  normaliseEmail,
+  noteFailure,
+  oauthNext,
+  PROVIDERS,
+  sameOrigin,
+  startSession,
+  throttled,
+  validEmail
+} from './auth'
+import { appApi, approveLink, devicesOf, findLink, LICENCE_DAYS, MAX_DEVICES, owns } from './app'
+import { captureOrder, createOrder, currencyOf, money, parsePrice, salesOpen, sendPayout, splitSale } from './shop'
+import type { Safe, Viewer } from './html'
+import { html, megabytes, page, redirect, respond, STYLE } from './html'
+
+export interface Env {
+  DB: D1Database
+  PACKS: R2Bucket
+  ADMIN_USER_IDS?: string
+  MAX_PACK_MB?: string
+  TWITCH_CLIENT_ID?: string
+  TWITCH_CLIENT_SECRET?: string
+  GOOGLE_CLIENT_ID?: string
+  GOOGLE_CLIENT_SECRET?: string
+  KICK_CLIENT_ID?: string
+  KICK_CLIENT_SECRET?: string
+  /** Selling is switched on by giving the site PayPal credentials. */
+  PAYPAL_CLIENT_ID?: string
+  PAYPAL_CLIENT_SECRET?: string
+  /** 'live' takes real money; anything else is PayPal's sandbox. */
+  PAYPAL_ENV?: string
+  /** The site's share of each sale, and tax held back from it, as percentages of the price. */
+  COMMISSION_PERCENT?: string
+  TAX_PERCENT?: string
+  CURRENCY?: string
+  /** Signs the licences purchased packs are delivered with. Its public half is built into the app. */
+  LICENSE_PRIVATE_KEY?: string
+  /** Where the installer is, if it is not kept in this site's own storage. */
+  DOWNLOAD_URL?: string
+}
+
+const CATEGORIES: Record<string, string> = {
+  theme: 'Full themes',
+  overlay: 'Overlays',
+  alerts: 'Alerts',
+  transition: 'Transitions',
+  scene: 'Scenes'
+}
+
+const PAGE_SIZE = 24
+const MAX_PREVIEW_BYTES = 2 * 1024 * 1024
+/** How many packs one person may have waiting for review. */
+const MAX_PENDING = 10
+/** The kinds of file a pack may carry - the ones Hydracast will write out. */
+const ASSET_TYPES = /\.(png|jpe?g|gif|webp|bmp|svg|mp4|m4v|mov|webm|mkv|ogv|mp3|wav|ogg|m4a|aac|flac|opus|txt|log|csv|json|md)$/i
+
+interface PackRow {
+  id: string
+  owner_id: string
+  name: string
+  description: string
+  category: string
+  tags: string
+  canvas_w: number
+  canvas_h: number
+  scenes: string
+  hosts: string
+  files: number
+  has_transition: number
+  bytes: number
+  preview_type: string
+  /** `withdrawn`: taken off sale by its creator, kept for those who bought it. */
+  status: 'pending' | 'approved' | 'rejected' | 'withdrawn'
+  price_cents: number
+  reason: string
+  downloads: number
+  created_at: number
+  owner_name: string
+  owner_avatar: string
+}
+
+const PACK_COLUMNS = `packs.*, users.name AS owner_name, users.avatar AS owner_avatar
+  FROM packs JOIN users ON users.id = packs.owner_id`
+
+const fileKey = (id: string): string => `packs/${id}.${PACK_EXTENSION}`
+const previewKey = (id: string): string => `previews/${id}`
+
+const list = (json: string): string[] => {
+  try {
+    const value = JSON.parse(json)
+    return Array.isArray(value) ? value.map(String) : []
+  } catch {
+    return []
+  }
+}
+
+const day = (ms: number): string => new Date(ms).toISOString().slice(0, 10)
+
+/** What kind of image these bytes are, by what they are rather than what they are called. */
+function imageType(bytes: Uint8Array): string | null {
+  const starts = (...sig: number[]): boolean => sig.every((b, i) => bytes[i] === b)
+  if (starts(0x89, 0x50, 0x4e, 0x47)) return 'image/png'
+  if (starts(0xff, 0xd8, 0xff)) return 'image/jpeg'
+  if (starts(0x52, 0x49, 0x46, 0x46) && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) {
+    return 'image/webp'
+  }
+  return null
+}
+
+/** The web hosts a pack's browser sources would open. */
+function hostsOf(pack: Pack): string[] {
+  const hosts = new Set<string>()
+  for (const scene of pack.scenes) {
+    for (const source of scene.sources) {
+      if (source.kind !== 'browser' || !source.url) continue
+      try {
+        const url = new URL(source.url)
+        if (url.protocol === 'http:' || url.protocol === 'https:') hosts.add(url.host)
+      } catch {
+        /* not a URL; the app drops it on install */
+      }
+    }
+  }
+  return [...hosts].slice(0, 50)
+}
+
+/* ---------------------------------------------------------------- pages ---*/
+
+const card = (pack: PackRow): Safe => html`
+  <a class="card" href="/packs/${pack.id}">
+    <img class="shot" src="/packs/${pack.id}/preview" alt="" loading="lazy" />
+    <div class="meta">
+      <div class="name">${pack.name}</div>
+      <div class="by">
+        <span>${pack.owner_name}</span>
+        ${pack.price_cents
+          ? html`<span class="price">${(pack.price_cents / 100).toFixed(2)}</span>`
+          : html`<span class="price free">Free</span>`}
+      </div>
+    </div>
+  </a>
+`
+
+async function browse(request: Request, env: Env, viewer: Viewer | null): Promise<Response> {
+  const url = new URL(request.url)
+  const q = (url.searchParams.get('q') ?? '').trim().slice(0, 80)
+  const category = url.searchParams.get('category') ?? ''
+  const sort = url.searchParams.get('sort') === 'popular' ? 'popular' : 'new'
+  const pageNumber = Math.max(1, Number(url.searchParams.get('page')) || 1)
+
+  const where = ["packs.status = 'approved'"]
+  const args: unknown[] = []
+  if (q) {
+    const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`
+    where.push("(packs.name LIKE ? ESCAPE '\\' OR packs.description LIKE ? ESCAPE '\\' OR packs.tags LIKE ? ESCAPE '\\')")
+    args.push(like, like, like)
+  }
+  if (CATEGORIES[category]) {
+    where.push('packs.category = ?')
+    args.push(category)
+  }
+  const { results } = await env.DB.prepare(
+    `SELECT ${PACK_COLUMNS} WHERE ${where.join(' AND ')}
+     ORDER BY ${sort === 'popular' ? 'packs.downloads DESC,' : ''} packs.created_at DESC
+     LIMIT ? OFFSET ?`
+  )
+    .bind(...args, PAGE_SIZE + 1, (pageNumber - 1) * PAGE_SIZE)
+    .all<PackRow>()
+
+  const link = (change: Record<string, string>): string => {
+    const params = new URLSearchParams({ q, category, sort, ...change })
+    for (const [key, value] of [...params]) if (!value || (key === 'sort' && value === 'new')) params.delete(key)
+    const query = params.toString()
+    return query ? `/packs?${query}` : '/packs'
+  }
+  const more = results.length > PAGE_SIZE
+  const body = html`
+    <h1>${q ? `Packs matching "${q}"` : 'Scene packs for Hydracast'}</h1>
+    <p class="sub">Overlays, alert boxes, transitions and whole themes, made by other streamers.</p>
+    <div class="filters">
+      <a class="chip ${category ? '' : 'on'}" href="${link({ category: '', page: '' })}">Everything</a>
+      ${Object.entries(CATEGORIES).map(
+        ([id, label]) =>
+          html`<a class="chip ${category === id ? 'on' : ''}" href="${link({ category: id, page: '' })}">${label}</a>`
+      )}
+      <span style="flex:1"></span>
+      <a class="chip ${sort === 'new' ? 'on' : ''}" href="${link({ sort: 'new', page: '' })}">Newest</a>
+      <a class="chip ${sort === 'popular' ? 'on' : ''}" href="${link({ sort: 'popular', page: '' })}">Most downloaded</a>
+    </div>
+    ${results.length
+      ? html`<div class="grid">${results.slice(0, PAGE_SIZE).map(card)}</div>`
+      : html`<div class="empty">
+          ${q || category ? 'Nothing matches that yet.' : 'No packs have been published yet.'}
+          <a href="/upload"><u>Publish the first one</u></a>.
+        </div>`}
+    <div class="pager">
+      ${pageNumber > 1 ? html`<a class="btn" href="${link({ page: String(pageNumber - 1) })}">Newer</a>` : ''}
+      ${more ? html`<a class="btn" href="${link({ page: String(pageNumber + 1) })}">Older</a>` : ''}
+    </div>
+  `
+  return respond(page('Browse', viewer, body))
+}
+
+const getPack = (env: Env, id: string): Promise<PackRow | null> =>
+  env.DB.prepare(`SELECT ${PACK_COLUMNS} WHERE packs.id = ?`).bind(id).first<PackRow>()
+
+/** A pack that is not listed is only there for its owner and for reviewers. */
+const maySee = (pack: PackRow, viewer: Viewer | null): boolean =>
+  pack.status === 'approved' || (!!viewer && (viewer.admin || viewer.id === pack.owner_id))
+
+async function packPage(env: Env, pack: PackRow, viewer: Viewer | null, notice?: string, bad = false): Promise<Response> {
+  const scenes = list(pack.scenes)
+  const hosts = list(pack.hosts)
+  const mine = viewer?.id === pack.owner_id
+  const paid = pack.price_cents > 0
+  const owned = !!viewer && (await owns(env, viewer.id, pack))
+  const price = money(pack.price_cents, currencyOf(env))
+  // A paid pack is never handed out as a file: it reaches its owners through
+  // the app, which keeps it tied to their account.
+  const get = !paid
+    ? html`<a class="btn primary" href="/packs/${pack.id}/download">Download - ${megabytes(pack.bytes)}</a>
+        <p class="hint">
+          In Hydracast, open <b>Scenes &amp; sources</b> and press the down arrow at the top of
+          <b>Scenes</b>, then choose this file.
+        </p>`
+    : owned
+      ? html`<p><span class="status approved">${mine ? 'Your pack' : 'In your library'}</span></p>
+          <p class="hint">
+            Open Hydracast, sign in under <b>Account</b>, and add it from <b>Library</b>. It works on up
+            to ${MAX_DEVICES} of your PCs, and offline for ${LICENCE_DAYS} days at a time.
+          </p>
+          ${mine || viewer?.admin
+            ? html`<a class="hint" href="/packs/${pack.id}/download"><u>Download the original file</u></a>`
+            : ''}`
+      : pack.status !== 'approved'
+        ? html`<p class="hint">This pack is no longer on sale.</p>`
+        : !salesOpen(env)
+          ? html`<p class="hint">${price} - sales are not open yet.</p>`
+          : html`<form method="post" action="/packs/${pack.id}/buy">
+                <button class="primary">Buy for ${price}</button>
+              </form>
+              <p class="hint">
+                Paid through PayPal. It is added to your account and used from inside Hydracast, on up
+                to ${MAX_DEVICES} of your PCs.
+              </p>`
+  const body = html`
+    <div class="detail">
+      <div>
+        <img class="shot" src="/packs/${pack.id}/preview" alt="Preview of ${pack.name}" />
+        <h2>About this pack</h2>
+        <p class="desc">${pack.description || 'The creator has not written a description.'}</p>
+      </div>
+      <div>
+        <div class="box">
+          <h1>${pack.name}</h1>
+          <p class="sub">
+            by <a href="/u/${pack.owner_id}"><u>${pack.owner_name}</u></a>
+            ${pack.status !== 'approved' ? html` <span class="status ${pack.status}">${pack.status}</span>` : ''}
+          </p>
+          ${pack.status === 'rejected' && pack.reason ? html`<p class="hint">Reviewer's note: ${pack.reason}</p>` : ''}
+          ${get}
+        </div>
+        <div class="box">
+          <dl class="facts">
+            <dt>Price</dt>
+            <dd>${paid ? price : 'Free'}</dd>
+            <dt>Kind</dt>
+            <dd>${CATEGORIES[pack.category] ?? pack.category}</dd>
+            <dt>Scenes</dt>
+            <dd>${scenes.join(', ')}</dd>
+            <dt>Made for</dt>
+            <dd>${pack.canvas_w}x${pack.canvas_h} - scaled to your canvas on install</dd>
+            <dt>Files inside</dt>
+            <dd>${pack.files}${pack.has_transition ? ' - includes a scene transition' : ''}</dd>
+            ${hosts.length ? html`<dt>Opens pages from</dt><dd>${hosts.join(', ')}</dd>` : ''}
+            ${pack.tags ? html`<dt>Tags</dt><dd>${pack.tags}</dd>` : ''}
+            <dt>Published</dt>
+            <dd>${day(pack.created_at)}</dd>
+            <dt>Downloads</dt>
+            <dd>${pack.downloads}</dd>
+          </dl>
+        </div>
+        ${mine || viewer?.admin
+          ? html`<div class="box">
+              <form method="post" action="/packs/${pack.id}/delete">
+                <button class="danger">${paid ? 'Take off sale' : 'Delete this pack'}</button>
+              </form>
+            </div>`
+          : ''}
+      </div>
+    </div>
+  `
+  return respond(page(pack.name, viewer, body, notice ? { text: notice, bad } : undefined), bad ? 400 : 200)
+}
+
+async function profile(env: Env, viewer: Viewer | null, id: string): Promise<Response> {
+  const user = await env.DB.prepare('SELECT id, name, avatar, created_at FROM users WHERE id = ?')
+    .bind(id)
+    .first<{ id: string; name: string; avatar: string; created_at: number }>()
+  if (!user) return notFound(viewer)
+  const { results } = await env.DB.prepare(
+    `SELECT ${PACK_COLUMNS} WHERE packs.owner_id = ? AND packs.status = 'approved' ORDER BY packs.created_at DESC LIMIT 100`
+  )
+    .bind(id)
+    .all<PackRow>()
+  const body = html`
+    <h1>${user.avatar ? html`<img class="avatar" src="${user.avatar}" alt="" /> ` : ''}${user.name}</h1>
+    <p class="sub">Publishing since ${day(user.created_at)} - ${results.length} pack${results.length === 1 ? '' : 's'}</p>
+    ${results.length
+      ? html`<div class="grid">${results.map(card)}</div>`
+      : html`<div class="empty">Nothing published yet.</div>`}
+  `
+  return respond(page(user.name, viewer, body))
+}
+
+function signInPage(env: Env, viewer: Viewer | null, error = '', next = '/'): Response {
+  const providers = enabledProviders(env)
+  const body = html`
+    <h1>Sign in</h1>
+    <p class="sub">One account both downloads and publishes. Use whichever of these you like.</p>
+    ${providers.length
+      ? html`<div class="providers">
+          ${providers.map(
+            (name) =>
+              html`<a class="btn" href="/auth/${name}?next=${encodeURIComponent(next)}"
+                >Continue with ${PROVIDERS[name].label}</a
+              >`
+          )}
+        </div>`
+      : ''}
+    <div class="split">
+      <form class="stack box" method="post" action="/signin">
+        <h2 style="margin:0">With an email and password</h2>
+        <input type="hidden" name="next" value="${next}" />
+        <label>Email <input name="email" type="email" required autocomplete="email" /></label>
+        <label>Password <input name="password" type="password" required autocomplete="current-password" /></label>
+        <button class="primary">Sign in</button>
+      </form>
+      <form class="stack box" method="post" action="/signup">
+        <h2 style="margin:0">New here? Make an account</h2>
+        <input type="hidden" name="next" value="${next}" />
+        <label>Name shown on your packs <input name="name" required maxlength="40" autocomplete="nickname" /></label>
+        <label>Email <input name="email" type="email" required autocomplete="email" /></label>
+        <label
+          >Password <span class="hint">At least 10 characters.</span>
+          <input name="password" type="password" required minlength="10" autocomplete="new-password" />
+        </label>
+        <button class="primary">Create account</button>
+        <span class="hint">
+          There is no password reset by email yet - attach a Twitch, Google or Kick sign-in on your
+          account page so you always have a way back in.
+        </span>
+      </form>
+    </div>
+  `
+  return respond(page('Sign in', viewer, body, error ? { text: error, bad: true } : undefined), error ? 400 : 200)
+}
+
+async function uploadPage(env: Env, viewer: Viewer, error = ''): Promise<Response> {
+  const seller = await env.DB.prepare('SELECT paypal_email FROM users WHERE id = ?').bind(viewer.id).first<{ paypal_email: string }>()
+  const canSell = salesOpen(env) && !!seller?.paypal_email
+  const body = html`
+    <h1>Publish a pack</h1>
+    <p class="sub">
+      Export it from Hydracast first: <b>Scenes &amp; sources</b>, then the up arrow at the top of
+      <b>Scenes</b>. Its name and description come from the pack itself.
+    </p>
+    <form class="stack" method="post" action="/upload" enctype="multipart/form-data">
+      <label
+        >Pack file <span class="hint">A .${PACK_EXTENSION} file, up to ${maxPackMb(env)} MB.</span>
+        <input name="pack" type="file" accept=".${PACK_EXTENSION}" required />
+      </label>
+      <label
+        >Preview image <span class="hint">A screenshot of it in use. PNG, JPEG or WebP, up to 2 MB, 16:9 looks best.</span>
+        <input name="preview" type="file" accept="image/png,image/jpeg,image/webp" required />
+      </label>
+      <label
+        >What kind of pack is it?
+        <select name="category">
+          ${Object.entries(CATEGORIES).map(([id, label]) => html`<option value="${id}">${label}</option>`)}
+        </select>
+      </label>
+      <label
+        >Tags <span class="hint">Optional. A few words people might search for, separated by commas.</span>
+        <input name="tags" maxlength="120" placeholder="neon, minimal, fps" />
+      </label>
+      ${canSell
+        ? html`<label
+            >Price in ${currencyOf(env)} <span class="hint">Leave empty for a free pack. Otherwise 1.00 to 500.00.</span>
+            <input name="price" inputmode="decimal" placeholder="Free" maxlength="8" />
+          </label>`
+        : html`<span class="hint">
+            This pack will be free.
+            ${salesOpen(env)
+              ? html`To sell packs, <a href="/account"><u>add your PayPal address</u></a> first.`
+              : 'Selling is not open yet.'}
+          </span>`}
+      <button class="primary">Send for review</button>
+      <span class="hint">
+        Every pack is looked at before it is listed. Only upload work that is yours to share, and
+        nothing that is not fit for a general audience.
+      </span>
+    </form>
+  `
+  return respond(page('Publish', viewer, body, error ? { text: error, bad: true } : undefined), error ? 400 : 200)
+}
+
+async function accountPage(env: Env, viewer: Viewer, notice = '', bad = false): Promise<Response> {
+  const { results: packs } = await env.DB.prepare(
+    `SELECT ${PACK_COLUMNS} WHERE packs.owner_id = ? ORDER BY packs.created_at DESC`
+  )
+    .bind(viewer.id)
+    .all<PackRow>()
+  const { results: identities } = await env.DB.prepare('SELECT provider FROM identities WHERE user_id = ?')
+    .bind(viewer.id)
+    .all<{ provider: ProviderName }>()
+  const account = await env.DB.prepare('SELECT email, paypal_email FROM users WHERE id = ?')
+    .bind(viewer.id)
+    .first<{ email: string | null; paypal_email: string }>()
+  const devices = await devicesOf(env, viewer.id)
+  const earnings = await env.DB.prepare(
+    `SELECT COUNT(*) AS sales,
+            COALESCE(SUM(CASE WHEN payout_id IS NULL THEN seller_cents ELSE 0 END), 0) AS owed,
+            COALESCE(SUM(CASE WHEN payout_id IS NOT NULL THEN seller_cents ELSE 0 END), 0) AS sent
+     FROM purchases WHERE seller_id = ? AND status = 'paid'`
+  )
+    .bind(viewer.id)
+    .first<{ sales: number; owed: number; sent: number }>()
+  const currency = currencyOf(env)
+  const attached = new Set(identities.map((i) => i.provider))
+  const offered = enabledProviders(env).filter((name) => !attached.has(name))
+
+  const body = html`
+    <h1>Your account</h1>
+    <p class="sub">Your user id is <code>${viewer.id}</code></p>
+    <div class="split">
+      <form class="stack box" method="post" action="/account">
+        <label>Name shown on your packs <input name="name" value="${viewer.name}" required maxlength="40" /></label>
+        <button>Save name</button>
+      </form>
+      <div class="box">
+        <b>Ways you sign in</b>
+        <p class="hint">
+          ${[...(account?.email ? [`Email (${account.email})`] : []), ...[...attached].map((p) => PROVIDERS[p].label)].join(
+            ', '
+          )}
+        </p>
+        ${offered.map((name) => html`<a class="btn" href="/auth/${name}?next=/account">Attach ${PROVIDERS[name].label}</a> `)}
+        <form method="post" action="/signout" style="margin-top:14px"><button>Sign out</button></form>
+      </div>
+    </div>
+    <div class="split" style="margin-top:24px">
+      <form class="stack box" method="post" action="/account/paypal">
+        <b>Getting paid</b>
+        <label
+          >PayPal address your earnings are sent to
+          <input name="paypal" type="email" value="${account?.paypal_email ?? ''}" placeholder="you@example.com" />
+        </label>
+        <span class="hint">
+          ${earnings?.sales ?? 0} sale(s) - ${money(earnings?.owed ?? 0, currency)} waiting to be paid out,
+          ${money(earnings?.sent ?? 0, currency)} paid so far. From each sale PayPal's fee and the site's
+          commission are taken off first.
+        </span>
+        <button>Save PayPal address</button>
+        <a class="hint" href="/orders"><u>See every sale and purchase</u></a>
+      </form>
+      <div class="box">
+        <b>PCs signed in to this account</b>
+        <p class="hint">Purchased packs work on up to ${MAX_DEVICES} PCs. Sign one out to free its place.</p>
+        ${devices.length
+          ? devices.map(
+              (device) => html`<form method="post" action="/account/devices" style="display:flex;gap:10px;align-items:center;margin-top:8px">
+                <input type="hidden" name="device" value="${device.device_id}" />
+                <span style="flex:1">${device.device_name} <span class="hint">- last seen ${day(device.last_seen)}</span></span>
+                <button class="danger">Sign out</button>
+              </form>`
+            )
+          : html`<p class="hint">None yet. In Hydracast, open <b>Account</b> and press <b>Sign in</b>.</p>`}
+      </div>
+    </div>
+    <h2>Your packs</h2>
+    ${packs.length
+      ? html`<div class="rows">
+          ${packs.map(
+            (pack) => html`<div class="row">
+              <img class="thumb" src="/packs/${pack.id}/preview" alt="" />
+              <div class="grow">
+                <a href="/packs/${pack.id}"><b>${pack.name}</b></a>
+                <span class="status ${pack.status}">${pack.status === 'pending' ? 'waiting for review' : pack.status}</span>
+                <div class="hint">
+                  ${pack.price_cents ? money(pack.price_cents, currency) : 'Free'} - ${day(pack.created_at)} -
+                  ${megabytes(pack.bytes)} - ${pack.downloads} downloads
+                  ${pack.status === 'rejected' && pack.reason ? ` - ${pack.reason}` : ''}
+                </div>
+              </div>
+              <form method="post" action="/packs/${pack.id}/delete">
+                <button class="danger">${pack.price_cents ? 'Take off sale' : 'Delete'}</button>
+              </form>
+            </div>`
+          )}
+        </div>`
+      : html`<div class="empty">You have not published anything yet. <a href="/upload"><u>Publish a pack</u></a>.</div>`}
+  `
+  return respond(page('Account', viewer, body, notice ? { text: notice, bad } : undefined))
+}
+
+async function adminPage(env: Env, viewer: Viewer, notice = ''): Promise<Response> {
+  const { results } = await env.DB.prepare(
+    `SELECT ${PACK_COLUMNS} WHERE packs.status = 'pending' ORDER BY packs.created_at ASC LIMIT 100`
+  ).all<PackRow>()
+  const body = html`
+    <h1>Waiting for review</h1>
+    <p class="sub">
+      Oldest first. Download a pack and install it in Hydracast to see it before approving - a pack
+      can only use the files inside it, but those files are whatever its creator put there.
+    </p>
+    ${results.length
+      ? html`<div class="rows">
+          ${results.map(
+            (pack) => html`<div class="row">
+              <img class="thumb" src="/packs/${pack.id}/preview" alt="" />
+              <div class="grow">
+                <a href="/packs/${pack.id}"><b>${pack.name}</b></a> by ${pack.owner_name}
+                <div class="hint">
+                  ${pack.price_cents ? money(pack.price_cents, currencyOf(env)) : 'Free'} -
+                  ${CATEGORIES[pack.category] ?? pack.category} - ${megabytes(pack.bytes)} - ${pack.files} file(s) -
+                  scenes: ${list(pack.scenes).join(', ')}
+                  ${list(pack.hosts).length ? ` - opens pages from: ${list(pack.hosts).join(', ')}` : ''}
+                </div>
+                <a class="hint" href="/packs/${pack.id}/download"><u>Download to inspect</u></a>
+              </div>
+              <form method="post" action="/admin/packs/${pack.id}">
+                <input name="reason" placeholder="Reason, if rejecting" maxlength="200" />
+                <button name="decision" value="approved" class="primary">Approve</button>
+                <button name="decision" value="rejected" class="danger">Reject</button>
+              </form>
+            </div>`
+          )}
+        </div>`
+      : html`<div class="empty">Nothing is waiting.</div>`}
+    ${await payoutsSection(env)}
+  `
+  return respond(page('Review', viewer, body, notice ? { text: notice } : undefined))
+}
+
+const notFound = (viewer: Viewer | null): Response =>
+  respond(page('Not found', viewer, html`<div class="empty">There is nothing at this address.</div>`), 404)
+
+const forbidden = (viewer: Viewer | null): Response =>
+  respond(page('Not allowed', viewer, html`<div class="empty">This page is not yours to open.</div>`), 403)
+
+/* -------------------------------------------------------------- actions ---*/
+
+const maxPackMb = (env: Env): number => Math.min(90, Math.max(1, Number(env.MAX_PACK_MB) || 25))
+
+/** Only ever back to a page of our own. */
+const safeNext = (next: string | null): string => (next && /^\/(?!\/)[\w\-/?=&.%]*$/.test(next) ? next : '/')
+
+async function createUser(env: Env, name: string, avatar: string, email: string | null, password: string | null): Promise<string> {
+  const id = crypto.randomUUID()
+  await env.DB.prepare('INSERT INTO users (id, name, avatar, email, password, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .bind(id, cleanName(name), avatar, email, password, Date.now())
+    .run()
+  return id
+}
+
+async function signUp(request: Request, env: Env): Promise<Response> {
+  const form = await request.formData()
+  const next = safeNext(String(form.get('next') ?? ''))
+  const email = normaliseEmail(String(form.get('email') ?? ''))
+  const password = String(form.get('password') ?? '')
+  const name = String(form.get('name') ?? '')
+  if (!validEmail(email)) return signInPage(env, null, 'That does not look like an email address.', next)
+  if (password.length < 10 || password.length > 200) {
+    return signInPage(env, null, 'Choose a password of at least 10 characters.', next)
+  }
+  if (!cleanName(name, '')) return signInPage(env, null, 'Choose a name to show on your packs.', next)
+  const taken = await env.DB.prepare('SELECT 1 FROM users WHERE email = ?').bind(email).first()
+  if (taken) return signInPage(env, null, 'There is already an account with that email. Sign in instead.', next)
+  const id = await createUser(env, name, '', email, await hashPassword(password))
+  return redirect(next, [['set-cookie', await startSession(request, env, id)]])
+}
+
+async function signIn(request: Request, env: Env): Promise<Response> {
+  const form = await request.formData()
+  const next = safeNext(String(form.get('next') ?? ''))
+  const email = normaliseEmail(String(form.get('email') ?? ''))
+  const password = String(form.get('password') ?? '')
+  const key = `email:${email}`
+  const locked = await throttled(env, key)
+  if (locked) return signInPage(env, null, locked, next)
+  const user = await env.DB.prepare('SELECT id, password FROM users WHERE email = ?')
+    .bind(email)
+    .first<{ id: string; password: string | null }>()
+  // The same answer whether the address is unknown or the password wrong.
+  if (!user?.password || !(await checkPassword(password, user.password))) {
+    await noteFailure(env, key)
+    return signInPage(env, null, 'That email and password do not match an account.', next)
+  }
+  await clearFailures(env, key)
+  return redirect(next, [['set-cookie', await startSession(request, env, user.id)]])
+}
+
+async function oauthCallback(request: Request, env: Env, viewer: Viewer | null, name: ProviderName): Promise<Response> {
+  const next = safeNext(oauthNext(request))
+  const result = await finishOAuth(request, env, name)
+  if (typeof result === 'string') return signInPage(env, viewer, result)
+  const clear: [string, string] = ['set-cookie', clearOAuthCookie(request)]
+
+  const known = await env.DB.prepare('SELECT user_id FROM identities WHERE provider = ? AND subject = ?')
+    .bind(name, result.subject)
+    .first<{ user_id: string }>()
+
+  // Signed in already: this attaches another way of signing in to the account.
+  if (viewer) {
+    if (known && known.user_id !== viewer.id) {
+      return accountPage(env, viewer, `That ${PROVIDERS[name].label} login already belongs to another account.`, true)
+    }
+    if (!known) {
+      await env.DB.prepare('INSERT INTO identities (provider, subject, user_id) VALUES (?, ?, ?)')
+        .bind(name, result.subject, viewer.id)
+        .run()
+    }
+    return redirect('/account', [clear])
+  }
+
+  let userId = known?.user_id
+  if (userId) {
+    // Keep the picture current; the name is theirs to set here and is left alone.
+    if (result.avatar) await env.DB.prepare('UPDATE users SET avatar = ? WHERE id = ?').bind(result.avatar, userId).run()
+  } else {
+    userId = await createUser(env, result.name, result.avatar, null, null)
+    await env.DB.prepare('INSERT INTO identities (provider, subject, user_id) VALUES (?, ?, ?)')
+      .bind(name, result.subject, userId)
+      .run()
+  }
+  return redirect(next, [clear, ['set-cookie', await startSession(request, env, userId)]])
+}
+
+async function upload(request: Request, env: Env, viewer: Viewer): Promise<Response> {
+  if (env.PACKS === NO_STORAGE) {
+    return uploadPage(env, viewer, 'Publishing is not open yet - file storage for the site is still being set up.')
+  }
+  const limit = maxPackMb(env) * 1024 * 1024
+  // Refused on its declared size before any of it is read.
+  if (Number(request.headers.get('content-length') ?? 0) > limit + MAX_PREVIEW_BYTES + 65536) {
+    return uploadPage(env, viewer, `That pack is over the ${maxPackMb(env)} MB limit.`)
+  }
+  const waiting = await env.DB.prepare("SELECT COUNT(*) AS n FROM packs WHERE owner_id = ? AND status = 'pending'")
+    .bind(viewer.id)
+    .first<{ n: number }>()
+  if ((waiting?.n ?? 0) >= MAX_PENDING) {
+    return uploadPage(env, viewer, 'You already have ten packs waiting for review. Wait for those first.')
+  }
+
+  let form: FormData
+  try {
+    form = await request.formData()
+  } catch {
+    return uploadPage(env, viewer, 'That upload could not be read. Try again.')
+  }
+  const file = form.get('pack') as unknown
+  const preview = form.get('preview') as unknown
+  if (!(file instanceof File) || !file.size) return uploadPage(env, viewer, 'Choose a pack file to publish.')
+  if (!(preview instanceof File) || !preview.size) return uploadPage(env, viewer, 'Add a preview image.')
+  if (file.size > limit) return uploadPage(env, viewer, `That pack is over the ${maxPackMb(env)} MB limit.`)
+  if (preview.size > MAX_PREVIEW_BYTES) return uploadPage(env, viewer, 'The preview image is over 2 MB.')
+
+  const previewBytes = new Uint8Array(await preview.arrayBuffer())
+  const previewType = imageType(previewBytes)
+  if (!previewType) return uploadPage(env, viewer, 'The preview has to be a PNG, JPEG or WebP image.')
+
+  const text = await file.text()
+  let raw: unknown
+  try {
+    raw = JSON.parse(text)
+  } catch {
+    return uploadPage(env, viewer, 'That file is not a Hydracast pack.')
+  }
+  const pack = readPack(raw)
+  if (typeof pack === 'string') return uploadPage(env, viewer, pack)
+  const odd = Object.values(pack.assets).find((asset) => !ASSET_TYPES.test(asset.name))
+  if (odd) return uploadPage(env, viewer, `This pack carries a file Hydracast would not use: ${odd.name}`)
+
+  // A price is only taken from someone who can be paid for it.
+  const seller = await env.DB.prepare('SELECT paypal_email FROM users WHERE id = ?').bind(viewer.id).first<{ paypal_email: string }>()
+  const price = parsePrice(String(form.get('price') ?? ''))
+  if (price === null) return uploadPage(env, viewer, 'The price has to be empty, or between 1.00 and 500.00.')
+  if (price > 0 && (!salesOpen(env) || !seller?.paypal_email)) {
+    return uploadPage(env, viewer, 'Add your PayPal address on your account page before selling a pack.')
+  }
+
+  const category = String(form.get('category') ?? '')
+  const tags = String(form.get('tags') ?? '')
+    .split(',')
+    .map((tag) => tag.replace(/[^\w\- ]+/g, '').trim().toLowerCase())
+    .filter(Boolean)
+    .slice(0, 8)
+    .join(', ')
+
+  const id = crypto.randomUUID()
+  await env.PACKS.put(fileKey(id), text, { httpMetadata: { contentType: 'application/octet-stream' } })
+  await env.PACKS.put(previewKey(id), previewBytes, { httpMetadata: { contentType: previewType } })
+  await env.DB.prepare(
+    `INSERT INTO packs (id, owner_id, name, description, category, tags, canvas_w, canvas_h, scenes, hosts,
+       files, has_transition, bytes, preview_type, status, created_at, price_cents)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+  )
+    .bind(
+      id,
+      viewer.id,
+      pack.name,
+      pack.description,
+      CATEGORIES[category] ? category : 'scene',
+      tags,
+      pack.canvas.width,
+      pack.canvas.height,
+      JSON.stringify(pack.scenes.map((scene) => scene.name.slice(0, 60)).slice(0, 40)),
+      JSON.stringify(hostsOf(pack)),
+      Object.keys(pack.assets).length,
+      pack.transition ? 1 : 0,
+      file.size,
+      previewType,
+      Date.now(),
+      price
+    )
+    .run()
+  return redirect(`/packs/${id}?sent=1`)
+}
+
+async function removePack(env: Env, viewer: Viewer, id: string): Promise<Response> {
+  const pack = await getPack(env, id)
+  if (!pack) return notFound(viewer)
+  if (!viewer.admin && pack.owner_id !== viewer.id) return forbidden(viewer)
+  // What has been bought stays bought: a pack with buyers comes off sale and
+  // out of the listings, but its file is kept for the accounts that own it.
+  const sold = await env.DB.prepare('SELECT 1 FROM purchases WHERE pack_id = ? LIMIT 1').bind(id).first()
+  let done = 'deleted'
+  if (sold) {
+    await env.DB.prepare("UPDATE packs SET status = 'withdrawn' WHERE id = ?").bind(id).run()
+    done = 'taken off sale; those who bought it keep it'
+  } else {
+    await env.DB.prepare('DELETE FROM packs WHERE id = ?').bind(id).run()
+    await env.PACKS.delete([fileKey(id), previewKey(id)])
+  }
+  const said = `${pack.name} was ${done}.`
+  return viewer.id === pack.owner_id ? accountPage(env, viewer, said) : adminPage(env, viewer, said)
+}
+
+async function review(request: Request, env: Env, viewer: Viewer, id: string): Promise<Response> {
+  const form = await request.formData()
+  const decision = String(form.get('decision') ?? '')
+  if (decision !== 'approved' && decision !== 'rejected') return adminPage(env, viewer)
+  const pack = await getPack(env, id)
+  if (!pack) return notFound(viewer)
+  await env.DB.prepare('UPDATE packs SET status = ?, reason = ?, reviewed_at = ? WHERE id = ?')
+    .bind(decision, decision === 'rejected' ? String(form.get('reason') ?? '').trim().slice(0, 200) : '', Date.now(), id)
+    .run()
+  return adminPage(env, viewer, `${pack.name} was ${decision}.`)
+}
+
+async function download(env: Env, viewer: Viewer | null, id: string, ctx: ExecutionContext): Promise<Response> {
+  const pack = await getPack(env, id)
+  if (!pack || !maySee(pack, viewer)) return notFound(viewer)
+  // The file of a paid pack goes only to its creator and to reviewers. Buyers
+  // get it through the app, never as something that can be passed on.
+  if (pack.price_cents > 0 && !(viewer && (viewer.admin || viewer.id === pack.owner_id))) return notFound(viewer)
+  const object = await env.PACKS.get(fileKey(id))
+  if (!object) return notFound(viewer)
+  // Counted for listed packs only, so a review does not inflate the number.
+  if (pack.status === 'approved') {
+    ctx.waitUntil(env.DB.prepare('UPDATE packs SET downloads = downloads + 1 WHERE id = ?').bind(id).run())
+  }
+  const name = pack.name.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-') || 'pack'
+  return new Response(object.body, {
+    headers: {
+      'content-type': 'application/octet-stream',
+      'content-disposition': `attachment; filename="${name}.${PACK_EXTENSION}"`,
+      'content-length': String(object.size),
+      'x-content-type-options': 'nosniff',
+      'cache-control': 'no-store'
+    }
+  })
+}
+
+async function previewImage(env: Env, viewer: Viewer | null, id: string): Promise<Response> {
+  const pack = await getPack(env, id)
+  if (!pack || !(maySee(pack, viewer) || (viewer && (await owns(env, viewer.id, pack))))) {
+    return new Response('Not found', { status: 404 })
+  }
+  const object = await env.PACKS.get(previewKey(id))
+  if (!object) return new Response('Not found', { status: 404 })
+  return new Response(object.body, {
+    headers: {
+      'content-type': pack.preview_type,
+      'x-content-type-options': 'nosniff',
+      'cache-control': pack.status === 'approved' ? 'public, max-age=3600' : 'no-store'
+    }
+  })
+}
+
+/** The catalogue as data, for Hydracast to browse from inside the app one day. */
+async function apiPacks(request: Request, env: Env): Promise<Response> {
+  const origin = new URL(request.url).origin
+  const { results } = await env.DB.prepare(
+    `SELECT ${PACK_COLUMNS} WHERE packs.status = 'approved' ORDER BY packs.created_at DESC LIMIT 100`
+  ).all<PackRow>()
+  return Response.json(
+    results.map((pack) => ({
+      id: pack.id,
+      name: pack.name,
+      description: pack.description,
+      category: pack.category,
+      creator: pack.owner_name,
+      bytes: pack.bytes,
+      downloads: pack.downloads,
+      priceCents: pack.price_cents,
+      currency: currencyOf(env),
+      page: `${origin}/packs/${pack.id}`,
+      preview: `${origin}/packs/${pack.id}/preview`,
+      download: pack.price_cents ? null : `${origin}/packs/${pack.id}/download`
+    })),
+    { headers: { 'access-control-allow-origin': '*', 'cache-control': 'public, max-age=60' } }
+  )
+}
+
+/* -------------------------------------------------------------- landing ---*/
+
+async function landing(env: Env, viewer: Viewer | null): Promise<Response> {
+  const { results } = await env.DB.prepare(
+    `SELECT ${PACK_COLUMNS} WHERE packs.status = 'approved' ORDER BY packs.downloads DESC, packs.created_at DESC LIMIT 4`
+  ).all<PackRow>()
+  const body = html`
+    <section class="hero">
+      <h1>One stream in. <span>Every platform out.</span></h1>
+      <p>
+        Hydracast builds your stream from scenes and sources and sends it to Twitch, YouTube, Kick and
+        more at once - with chat, alerts and viewer counts from all of them in one window.
+      </p>
+      <div class="actions">
+        <a class="btn primary" href="/download">Download for Windows</a>
+        ${viewer
+          ? html`<a class="btn" href="/library">Your library</a>`
+          : html`<a class="btn" href="/signin">Create your account</a>`}
+      </div>
+    </section>
+
+    <div class="features">
+      <div class="box"><b>A studio built in</b><span>Scenes, sources, a mixer, transitions and alert boxes. No other software needed.</span></div>
+      <div class="box"><b>Everywhere at once</b><span>One encode, relayed to every destination, each at its own bitrate.</span></div>
+      <div class="box"><b>Packs from creators</b><span>Overlays, alerts and whole themes, added to your scenes in one click.</span></div>
+      <div class="box"><b>Yours on every PC</b><span>Your scenes and what you have bought follow your account.</span></div>
+    </div>
+
+    <h2>Getting set up</h2>
+    <ol class="steps">
+      <li><a href="/download"><u>Download Hydracast</u></a> and install it.</li>
+      <li><a href="/signin"><u>Create an account</u></a> here - with Twitch, Google, Kick or an email address.</li>
+      <li>In Hydracast, open <b>Account</b> and press <b>Sign in</b>. It shows a code; confirm it in your browser.</li>
+      <li>Your scenes are backed up to your account, and anything you buy appears under <b>Library</b>.</li>
+    </ol>
+
+    ${results.length
+      ? html`<h2>Popular packs <a class="hint" href="/packs"><u>See all</u></a></h2>
+          <div class="grid">${results.map(card)}</div>`
+      : ''}
+  `
+  return respond(page('Multistream studio', viewer, body))
+}
+
+/** The installer: wherever DOWNLOAD_URL says, or the copy kept in this site's storage. */
+async function installer(env: Env): Promise<Response> {
+  if (env.DOWNLOAD_URL && /^https:\/\//.test(env.DOWNLOAD_URL)) return Response.redirect(env.DOWNLOAD_URL, 302)
+  const object = await env.PACKS.get('releases/Hydracast-Setup.exe')
+  if (!object) {
+    return respond(page('Download', null, html`<div class="empty">The installer has not been published here yet.</div>`), 404)
+  }
+  return new Response(object.body, {
+    headers: {
+      'content-type': 'application/octet-stream',
+      'content-disposition': 'attachment; filename="Hydracast-Setup.exe"',
+      'content-length': String(object.size),
+      'cache-control': 'public, max-age=300'
+    }
+  })
+}
+
+/* -------------------------------------------------------------- library ---*/
+
+async function libraryPage(env: Env, viewer: Viewer, bought: string | null): Promise<Response> {
+  const { results } = await env.DB.prepare(
+    `SELECT ${PACK_COLUMNS} JOIN purchases ON purchases.pack_id = packs.id
+     WHERE purchases.user_id = ? AND purchases.status = 'paid' ORDER BY purchases.paid_at DESC`
+  )
+    .bind(viewer.id)
+    .all<PackRow>()
+  const body = html`
+    <h1>Your library</h1>
+    <p class="sub">
+      What you have bought. Each pack is tied to your account: open Hydracast, sign in under
+      <b>Account</b>, and add it from <b>Library</b>. Receipts are under <a href="/orders"><u>Orders</u></a>.
+    </p>
+    ${results.length
+      ? html`<div class="grid">${results.map(card)}</div>`
+      : html`<div class="empty">Nothing bought yet. <a href="/packs"><u>Browse packs</u></a>.</div>`}
+  `
+  const just = bought ? results.find((p) => p.id === bought) : undefined
+  return respond(page('Library', viewer, body, just ? { text: `${just.name} is yours. It is waiting in Hydracast under Library.` } : undefined))
+}
+
+/* --------------------------------------------------------------- buying ---*/
+
+async function startPurchase(request: Request, env: Env, viewer: Viewer, id: string): Promise<Response> {
+  const pack = await getPack(env, id)
+  if (!pack || pack.status !== 'approved') return notFound(viewer)
+  if (!pack.price_cents) return redirect(`/packs/${id}`)
+  if (await owns(env, viewer.id, pack)) return redirect('/library')
+  if (!salesOpen(env)) return packPage(env, pack, viewer, 'Sales are not open yet.', true)
+
+  const purchase = crypto.randomUUID()
+  const origin = new URL(request.url).origin
+  await env.DB.prepare(
+    `INSERT INTO purchases (id, user_id, pack_id, seller_id, price_cents, status, created_at)
+     VALUES (?, ?, ?, ?, ?, 'created', ?)`
+  )
+    .bind(purchase, viewer.id, pack.id, pack.owner_id, pack.price_cents, Date.now())
+    .run()
+  try {
+    const order = await createOrder(
+      env,
+      purchase,
+      `${pack.name} - Hydracast pack`,
+      pack.price_cents,
+      `${origin}/purchases/${purchase}/return`,
+      `${origin}/purchases/${purchase}/cancel`
+    )
+    await env.DB.prepare('UPDATE purchases SET paypal_order = ? WHERE id = ?').bind(order.order, purchase).run()
+    return new Response(null, { status: 303, headers: { location: order.approve, 'cache-control': 'no-store' } })
+  } catch (err) {
+    await env.DB.prepare('DELETE FROM purchases WHERE id = ?').bind(purchase).run()
+    return packPage(env, pack, viewer, `The payment could not be started: ${(err as Error).message}`, true)
+  }
+}
+
+/**
+ * The buyer comes back from PayPal. Ownership is recorded only once PayPal
+ * confirms the money was taken - coming back to this address proves nothing.
+ */
+async function finishPurchase(request: Request, env: Env, viewer: Viewer, id: string, returned: boolean): Promise<Response> {
+  const purchase = await env.DB.prepare('SELECT * FROM purchases WHERE id = ? AND user_id = ?')
+    .bind(id, viewer.id)
+    .first<{ id: string; pack_id: string; price_cents: number; paypal_order: string; status: string }>()
+  if (!purchase) return notFound(viewer)
+  const pack = await getPack(env, purchase.pack_id)
+  if (!pack) return notFound(viewer)
+  if (purchase.status === 'paid') return redirect(`/library?bought=${pack.id}`)
+  if (!returned) {
+    await env.DB.prepare("DELETE FROM purchases WHERE id = ? AND status = 'created'").bind(id).run()
+    return packPage(env, pack, viewer, 'The payment was cancelled. Nothing was charged.', true)
+  }
+  if (new URL(request.url).searchParams.get('token') !== purchase.paypal_order) {
+    return packPage(env, pack, viewer, 'That payment does not belong to this purchase.', true)
+  }
+  const captured = await captureOrder(env, purchase.paypal_order, purchase.id, purchase.price_cents)
+  if (typeof captured === 'string') {
+    return packPage(env, pack, viewer, `The payment did not go through: ${captured}. Nothing was added to your library.`, true)
+  }
+  const split = splitSale(env, purchase.price_cents, captured.feeCents)
+  await env.DB.prepare(
+    `UPDATE purchases SET status = 'paid', paid_at = ?, fee_cents = ?, commission_cents = ?, tax_cents = ?, seller_cents = ?
+     WHERE id = ? AND status = 'created'`
+  )
+    .bind(Date.now(), split.fee, split.commission, split.tax, split.seller, id)
+    .run()
+  return redirect(`/library?bought=${pack.id}`)
+}
+
+/* --------------------------------------------------------------- orders ---*/
+
+interface OrderRow {
+  id: string
+  user_id: string
+  seller_id: string
+  pack_id: string
+  price_cents: number
+  fee_cents: number
+  commission_cents: number
+  tax_cents: number
+  seller_cents: number
+  paypal_order: string
+  status: string
+  payout_id: string | null
+  paid_at: number | null
+  created_at: number
+  pack_name: string
+  buyer_name: string
+  seller_name: string
+}
+
+const ORDER_COLUMNS = `purchases.*, packs.name AS pack_name, buyer.name AS buyer_name, seller.name AS seller_name
+  FROM purchases
+  JOIN packs ON packs.id = purchases.pack_id
+  JOIN users AS buyer ON buyer.id = purchases.user_id
+  JOIN users AS seller ON seller.id = purchases.seller_id`
+
+/** Short enough to read out, and the same on the buyer's receipt as on the seller's list. */
+const orderNumber = (id: string): string => `HC-${id.slice(0, 8).toUpperCase()}`
+
+/** What an account has bought and what it has sold, each with its receipt. */
+async function ordersPage(env: Env, viewer: Viewer): Promise<Response> {
+  const currency = currencyOf(env)
+  const { results: bought } = await env.DB.prepare(
+    `SELECT ${ORDER_COLUMNS} WHERE purchases.user_id = ? AND purchases.status != 'created' ORDER BY purchases.paid_at DESC LIMIT 200`
+  )
+    .bind(viewer.id)
+    .all<OrderRow>()
+  const { results: sold } = await env.DB.prepare(
+    `SELECT ${ORDER_COLUMNS} WHERE purchases.seller_id = ? AND purchases.status != 'created' ORDER BY purchases.paid_at DESC LIMIT 200`
+  )
+    .bind(viewer.id)
+    .all<OrderRow>()
+  const body = html`
+    <h1>Orders</h1>
+    <p class="sub">Everything you have bought, and every sale of your own packs.</p>
+    <h2>Purchases</h2>
+    ${bought.length
+      ? html`<table class="money">
+          <tr><th>Order</th><th>Date</th><th>Pack</th><th>Seller</th><th class="n">Paid</th><th></th></tr>
+          ${bought.map(
+            (o) => html`<tr>
+              <td>${orderNumber(o.id)}</td>
+              <td>${day(o.paid_at ?? o.created_at)}</td>
+              <td><a href="/packs/${o.pack_id}"><u>${o.pack_name}</u></a></td>
+              <td>${o.seller_name}</td>
+              <td class="n">${money(o.price_cents, currency)}${o.status === 'refunded' ? ' (refunded)' : ''}</td>
+              <td class="n"><a href="/orders/${o.id}"><u>Receipt</u></a></td>
+            </tr>`
+          )}
+        </table>`
+      : html`<div class="empty">You have not bought anything yet.</div>`}
+    <h2>Sales</h2>
+    ${sold.length
+      ? html`<table class="money">
+          <tr>
+            <th>Order</th><th>Date</th><th>Pack</th><th>Buyer</th><th class="n">Price</th><th class="n">PayPal fee</th>
+            <th class="n">Commission</th><th class="n">Tax</th><th class="n">You earn</th><th>Paid out</th><th></th>
+          </tr>
+          ${sold.map(
+            (o) => html`<tr>
+              <td>${orderNumber(o.id)}</td>
+              <td>${day(o.paid_at ?? o.created_at)}</td>
+              <td>${o.pack_name}</td>
+              <td>${o.buyer_name}</td>
+              <td class="n">${money(o.price_cents, currency)}</td>
+              <td class="n">${money(o.fee_cents, currency)}</td>
+              <td class="n">${money(o.commission_cents, currency)}</td>
+              <td class="n">${money(o.tax_cents, currency)}</td>
+              <td class="n">${o.status === 'refunded' ? 'refunded' : money(o.seller_cents, currency)}</td>
+              <td>${o.payout_id ? 'yes' : 'not yet'}</td>
+              <td class="n"><a href="/orders/${o.id}"><u>Details</u></a></td>
+            </tr>`
+          )}
+        </table>`
+      : html`<div class="empty">No sales yet.</div>`}
+  `
+  return respond(page('Orders', viewer, body))
+}
+
+/**
+ * One order on a page of its own, to keep or print. The buyer sees what they
+ * paid; the seller and reviewers also see how the price was divided.
+ */
+async function orderPage(env: Env, viewer: Viewer, id: string): Promise<Response> {
+  const order = await env.DB.prepare(`SELECT ${ORDER_COLUMNS} WHERE purchases.id = ? AND purchases.status != 'created'`)
+    .bind(id)
+    .first<OrderRow>()
+  const buyer = order?.user_id === viewer.id
+  const seller = order?.seller_id === viewer.id
+  if (!order || !(buyer || seller || viewer.admin)) return notFound(viewer)
+  const currency = currencyOf(env)
+  const body = html`
+    <div class="box" style="max-width:640px">
+      <h1>${buyer ? 'Receipt' : 'Sale'} ${orderNumber(order.id)}</h1>
+      <p class="sub">${order.status === 'refunded' ? 'Refunded' : 'Paid'} - ${order.paid_at ? new Date(order.paid_at).toISOString().replace('T', ' ').slice(0, 16) + ' UTC' : ''}</p>
+      <dl class="facts">
+        <dt>Item</dt>
+        <dd>${order.pack_name} - Hydracast pack, licence for one account</dd>
+        <dt>Sold by</dt>
+        <dd>${order.seller_name}</dd>
+        <dt>Bought by</dt>
+        <dd>${order.buyer_name}</dd>
+        <dt>Total paid</dt>
+        <dd><b>${money(order.price_cents, currency)}</b></dd>
+        <dt>Paid with</dt>
+        <dd>PayPal - reference ${order.paypal_order || 'not recorded'}</dd>
+        <dt>Order id</dt>
+        <dd><code>${order.id}</code></dd>
+      </dl>
+      ${seller || viewer.admin
+        ? html`<h2>How the price was divided</h2>
+            <table class="money">
+              <tr><td>Price</td><td class="n">${money(order.price_cents, currency)}</td></tr>
+              <tr><td>PayPal fee</td><td class="n">- ${money(order.fee_cents, currency)}</td></tr>
+              <tr><td>Hydracast commission</td><td class="n">- ${money(order.commission_cents, currency)}</td></tr>
+              <tr><td>Tax held back</td><td class="n">- ${money(order.tax_cents, currency)}</td></tr>
+              <tr><td><b>Seller's earnings</b></td><td class="n"><b>${money(order.seller_cents, currency)}</b></td></tr>
+              <tr><td>Paid out to the seller</td><td class="n">${order.payout_id ? 'yes' : 'not yet'}</td></tr>
+            </table>`
+        : ''}
+      <p class="hint" style="margin-top:16px">
+        Use your browser's Print to keep a copy. <a href="/orders"><u>All orders</u></a>
+      </p>
+    </div>
+  `
+  return respond(page(`Order ${orderNumber(order.id)}`, viewer, body))
+}
+
+/* -------------------------------------------------------------- payouts ---*/
+
+interface Owed {
+  seller_id: string
+  name: string
+  paypal_email: string
+  sales: number
+  owed: number
+}
+
+const owedSellers = (env: Env): Promise<Owed[]> =>
+  env.DB.prepare(
+    `SELECT purchases.seller_id, users.name, users.paypal_email, COUNT(*) AS sales, SUM(purchases.seller_cents) AS owed
+     FROM purchases JOIN users ON users.id = purchases.seller_id
+     WHERE purchases.status = 'paid' AND purchases.payout_id IS NULL
+     GROUP BY purchases.seller_id HAVING owed > 0 ORDER BY owed DESC`
+  )
+    .all<Owed>()
+    .then((r) => r.results)
+
+async function payoutsSection(env: Env): Promise<Safe> {
+  const sellers = await owedSellers(env)
+  const totals = await env.DB.prepare(
+    `SELECT COALESCE(SUM(price_cents), 0) AS gross, COALESCE(SUM(fee_cents), 0) AS fees,
+            COALESCE(SUM(commission_cents), 0) AS commission, COALESCE(SUM(tax_cents), 0) AS tax
+     FROM purchases WHERE status = 'paid'`
+  ).first<{ gross: number; fees: number; commission: number; tax: number }>()
+  const currency = currencyOf(env)
+  return html`
+    <h2>Sales and payouts</h2>
+    <p class="hint">
+      All sales so far: ${money(totals?.gross ?? 0, currency)} taken, ${money(totals?.fees ?? 0, currency)} in PayPal
+      fees, ${money(totals?.commission ?? 0, currency)} commission, ${money(totals?.tax ?? 0, currency)} tax held back.
+      Paying a seller sends what their sales have earned to their PayPal address, from the site's PayPal balance.
+    </p>
+    ${sellers.length
+      ? html`<table class="money">
+          <tr><th>Seller</th><th>PayPal</th><th class="n">Sales</th><th class="n">Owed</th><th></th></tr>
+          ${sellers.map(
+            (seller) => html`<tr>
+              <td>${seller.name}</td>
+              <td>${seller.paypal_email || 'not set'}</td>
+              <td class="n">${seller.sales}</td>
+              <td class="n">${money(seller.owed, currency)}</td>
+              <td class="n">
+                <form method="post" action="/admin/payouts/${seller.seller_id}">
+                  <button class="primary" ${seller.paypal_email ? '' : 'disabled'}>Pay</button>
+                </form>
+              </td>
+            </tr>`
+          )}
+        </table>`
+      : html`<div class="empty">Nobody is owed anything.</div>`}
+  `
+}
+
+async function payOut(env: Env, viewer: Viewer, sellerId: string): Promise<Response> {
+  const seller = (await owedSellers(env)).find((s) => s.seller_id === sellerId)
+  if (!seller) return adminPage(env, viewer, 'That seller is not owed anything.')
+  if (!seller.paypal_email) return adminPage(env, viewer, `${seller.name} has not set a PayPal address.`)
+
+  // The sales are claimed for this payout before any money moves, so pressing
+  // Pay twice finds nothing left to pay the second time.
+  const payout = crypto.randomUUID()
+  await env.DB.prepare(
+    "UPDATE purchases SET payout_id = ? WHERE seller_id = ? AND status = 'paid' AND payout_id IS NULL"
+  )
+    .bind(payout, sellerId)
+    .run()
+  const claimed = await env.DB.prepare('SELECT COALESCE(SUM(seller_cents), 0) AS total FROM purchases WHERE payout_id = ?')
+    .bind(payout)
+    .first<{ total: number }>()
+  const amount = claimed?.total ?? 0
+  if (amount <= 0) return adminPage(env, viewer, 'That seller is not owed anything.')
+
+  const record = (status: string, batch: string): Promise<unknown> =>
+    env.DB.prepare(
+      'INSERT INTO payouts (id, seller_id, amount_cents, paypal_email, paypal_batch, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    )
+      .bind(payout, sellerId, amount, seller.paypal_email, batch, status, Date.now())
+      .run()
+  try {
+    const batch = await sendPayout(env, payout, seller.paypal_email, amount)
+    await record('sent', batch)
+    return adminPage(env, viewer, `${money(amount, currencyOf(env))} sent to ${seller.name}.`)
+  } catch (err) {
+    // Nothing left PayPal, so the sales go back to being owed.
+    await env.DB.prepare('UPDATE purchases SET payout_id = NULL WHERE payout_id = ?').bind(payout).run()
+    await record('failed', '')
+    return adminPage(env, viewer, `The payout to ${seller.name} failed: ${(err as Error).message}`)
+  }
+}
+
+/* -------------------------------------------------------- linking the app ---*/
+
+async function linkPage(env: Env, viewer: Viewer, code: string, error = ''): Promise<Response> {
+  const link = code ? await findLink(env, code) : null
+  const body = link
+    ? html`
+        <h1>Sign Hydracast in?</h1>
+        <p class="sub">
+          A copy of Hydracast on <b>${link.device_name}</b> is asking to use your account,
+          <b>${viewer.name}</b>. Only continue if that is you and the code matches what it shows.
+        </p>
+        <p class="code">${link.code}</p>
+        <form class="stack" method="post" action="/link" style="margin-top:22px">
+          <input type="hidden" name="code" value="${link.code}" />
+          <button class="primary">Yes, sign it in</button>
+          <a class="btn" href="/account">No, cancel</a>
+        </form>
+      `
+    : html`
+        <h1>Sign Hydracast in</h1>
+        <p class="sub">Type the code Hydracast is showing under <b>Account</b>.</p>
+        <form class="stack" method="get" action="/link">
+          <label>Code <input name="code" required maxlength="12" autocomplete="off" value="${code}" /></label>
+          <button class="primary">Continue</button>
+        </form>
+      `
+  const notice = error || (code && !link ? 'That code is not waiting - it may have run out. Start the sign-in again in Hydracast.' : '')
+  return respond(page('Sign Hydracast in', viewer, body, notice ? { text: notice, bad: true } : undefined), notice ? 400 : 200)
+}
+
+async function confirmLink(request: Request, env: Env, viewer: Viewer): Promise<Response> {
+  const code = String((await request.formData()).get('code') ?? '')
+  const link = await findLink(env, code)
+  if (!link) return linkPage(env, viewer, code)
+  const refused = await approveLink(env, viewer.id, link)
+  if (refused) return accountPage(env, viewer, refused, true)
+  const body = html`
+    <h1>Hydracast is signed in</h1>
+    <p class="sub">Go back to Hydracast on <b>${link.device_name}</b> - it will finish by itself in a moment.</p>
+    <a class="btn" href="/library">Your library</a>
+  `
+  return respond(page('Signed in', viewer, body))
+}
+
+/* --------------------------------------------------------------- router ---*/
+
+/**
+ * Stands in for the bucket while the site runs without one. Everything reads
+ * as "not there" and nothing can be stored, so pages still open and publishing
+ * says why it cannot be done rather than failing.
+ */
+const NO_STORAGE = {
+  get: async () => null,
+  put: async () => {
+    throw new Error('File storage is not available yet')
+  },
+  delete: async () => undefined
+} as unknown as R2Bucket
+
+export default {
+  async fetch(request: Request, bound: Env, ctx: ExecutionContext): Promise<Response> {
+    const env: Env = bound.PACKS ? bound : { ...bound, PACKS: NO_STORAGE }
+    const url = new URL(request.url)
+    const path = url.pathname.replace(/\/+$/, '') || '/'
+    const method = request.method
+
+    if (path === '/style.css') {
+      return new Response(STYLE, { headers: { 'content-type': 'text/css; charset=utf-8', 'cache-control': 'public, max-age=3600' } })
+    }
+    if (path === '/api/packs' && method === 'GET') return apiPacks(request, env)
+    // The app signs its requests with a token of its own, not the site's cookie.
+    if (path.startsWith('/api/app/')) return appApi(request, env, path)
+    if (path === '/download' && method === 'GET') return installer(env)
+
+    const viewer = await currentViewer(request, env)
+    const signInFirst = (): Response => redirect(`/signin?next=${encodeURIComponent(path)}`)
+
+    if (method === 'GET') {
+      if (path === '/') return landing(env, viewer)
+      if (path === '/packs') return browse(request, env, viewer)
+      if (path === '/orders') return viewer ? ordersPage(env, viewer) : signInFirst()
+      const receipt = /^\/orders\/([0-9a-f-]{36})$/.exec(path)
+      if (receipt) return viewer ? orderPage(env, viewer, receipt[1]) : signInFirst()
+      if (path === '/library') return viewer ? libraryPage(env, viewer, url.searchParams.get('bought')) : signInFirst()
+      if (path === '/link') {
+        const code = url.searchParams.get('code') ?? ''
+        return viewer ? linkPage(env, viewer, code) : redirect(`/signin?next=${encodeURIComponent(`/link?code=${code}`)}`)
+      }
+      const settle = /^\/purchases\/([0-9a-f-]{36})\/(return|cancel)$/.exec(path)
+      if (settle) return viewer ? finishPurchase(request, env, viewer, settle[1], settle[2] === 'return') : signInFirst()
+      if (path === '/signin') {
+        return viewer ? redirect('/account') : signInPage(env, null, '', safeNext(url.searchParams.get('next')))
+      }
+      if (path === '/upload') return viewer ? uploadPage(env, viewer) : signInFirst()
+      if (path === '/account') return viewer ? accountPage(env, viewer) : signInFirst()
+      if (path === '/admin') return !viewer ? signInFirst() : viewer.admin ? adminPage(env, viewer) : forbidden(viewer)
+
+      const auth = /^\/auth\/(twitch|google|kick)(\/callback)?$/.exec(path)
+      if (auth) {
+        const name = auth[1] as ProviderName
+        if (!enabledProviders(env).includes(name)) return notFound(viewer)
+        return auth[2]
+          ? oauthCallback(request, env, viewer, name)
+          : beginOAuth(request, env, name, safeNext(url.searchParams.get('next')))
+      }
+
+      const pack = /^\/packs\/([0-9a-f-]{36})(\/download|\/preview)?$/.exec(path)
+      if (pack) {
+        if (pack[2] === '/download') return download(env, viewer, pack[1], ctx)
+        if (pack[2] === '/preview') return previewImage(env, viewer, pack[1])
+        const row = await getPack(env, pack[1])
+        // A pack taken off sale is still there for the accounts that bought it.
+        if (!row || !(maySee(row, viewer) || (viewer && (await owns(env, viewer.id, row))))) return notFound(viewer)
+        return packPage(env, row, viewer, url.searchParams.has('sent') ? 'Sent for review. It will be listed once it has been approved.' : undefined)
+      }
+
+      const user = /^\/u\/([0-9a-f-]{36})$/.exec(path)
+      if (user) return profile(env, viewer, user[1])
+      return notFound(viewer)
+    }
+
+    if (method === 'POST') {
+      if (!sameOrigin(request)) return new Response('This form was not sent from the site.', { status: 403 })
+      if (path === '/signin') return signIn(request, env)
+      if (path === '/signup') return signUp(request, env)
+      if (path === '/signout') return redirect('/', [['set-cookie', await endSession(request, env)]])
+      if (!viewer) return signInFirst()
+
+      if (path === '/upload') return upload(request, env, viewer)
+      if (path === '/account') {
+        const name = cleanName(String((await request.formData()).get('name') ?? ''), '')
+        if (!name) return accountPage(env, viewer, 'Choose a name to show on your packs.', true)
+        await env.DB.prepare('UPDATE users SET name = ? WHERE id = ?').bind(name, viewer.id).run()
+        return accountPage(env, { ...viewer, name }, 'Name saved.')
+      }
+      if (path === '/account/paypal') {
+        const paypal = normaliseEmail(String((await request.formData()).get('paypal') ?? ''))
+        if (paypal && !validEmail(paypal)) return accountPage(env, viewer, 'That does not look like a PayPal address.', true)
+        await env.DB.prepare('UPDATE users SET paypal_email = ? WHERE id = ?').bind(paypal, viewer.id).run()
+        return accountPage(env, viewer, paypal ? 'PayPal address saved.' : 'PayPal address removed.')
+      }
+      if (path === '/account/devices') {
+        const device = String((await request.formData()).get('device') ?? '')
+        await env.DB.prepare('DELETE FROM app_tokens WHERE user_id = ? AND device_id = ?').bind(viewer.id, device).run()
+        return accountPage(env, viewer, 'That PC was signed out.')
+      }
+      if (path === '/link') return confirmLink(request, env, viewer)
+      const buy = /^\/packs\/([0-9a-f-]{36})\/buy$/.exec(path)
+      if (buy) return startPurchase(request, env, viewer, buy[1])
+      const pay = /^\/admin\/payouts\/([0-9a-f-]{36})$/.exec(path)
+      if (pay) return viewer.admin ? payOut(env, viewer, pay[1]) : forbidden(viewer)
+      const remove = /^\/packs\/([0-9a-f-]{36})\/delete$/.exec(path)
+      if (remove) return removePack(env, viewer, remove[1])
+      const decide = /^\/admin\/packs\/([0-9a-f-]{36})$/.exec(path)
+      if (decide) return viewer.admin ? review(request, env, viewer, decide[1]) : forbidden(viewer)
+      return notFound(viewer)
+    }
+
+    return new Response('Method not allowed', { status: 405 })
+  }
+}

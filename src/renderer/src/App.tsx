@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import type {
   ActivityEvent,
@@ -26,8 +26,23 @@ import {
   uniqueLayoutName,
   withPanel
 } from '@shared/types'
+import type { SceneSource, StudioConfig } from '@shared/studio'
+import type { GameSuggestion } from '@shared/gamematch'
+import {
+  activeScene,
+  addSource,
+  commitEdit,
+  editedStudio,
+  containRect,
+  hugsContent,
+  hugsItsContent,
+  patchSource
+} from '@shared/studio'
+import { compositor } from './studio/compositor'
 import {
   AlertIcon,
+  GamepadIcon,
+  UserIcon,
   BellIcon,
   PenIcon,
   BroadcastIcon,
@@ -53,6 +68,14 @@ import ChatPane from './components/ChatPane'
 import ConnectModal from './components/ConnectModal'
 import ReconnectBanner from './components/ReconnectBanner'
 import SettingsModal from './components/SettingsModal'
+import SourceModal from './components/SourceModal'
+import PackModal from './components/PackModal'
+import AccountModal from './components/AccountModal'
+import type { AccountState } from '@shared/site'
+import { installPack } from '@shared/pack'
+import type { OpenedPack } from './components/PackModal'
+import StudioPanel from './components/StudioPanel'
+import StudioPreview from './components/StudioPreview'
 
 type View = 'broadcast' | 'logs'
 
@@ -90,6 +113,7 @@ const emptySnapshot: Snapshot = {
   chatStatus: {},
   viewers: {},
   auth: {},
+  studio: { encoding: false },
   broadcasting: false,
   sessionStartedAt: null
 }
@@ -120,6 +144,8 @@ export default function App() {
   const [sizing, setSizing] = useState<{ edge: ResizeEdge; width: number } | null>(null)
   const [view, setView] = useState<View>('broadcast')
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [accountOpen, setAccountOpen] = useState(false)
+  const [account, setAccount] = useState<AccountState | null>(null)
   const [focusPlatform, setFocusPlatform] = useState<string | null>(null)
   const [encoders, setEncoders] = useState<string[]>([])
   const [ffmpegPath, setFfmpegPath] = useState('')
@@ -134,6 +160,33 @@ export default function App() {
   /** Ids the user has waved away this session, so the banner asks only once. */
   const [dismissedStale, setDismissedStale] = useState<Set<string>>(new Set())
   const toastId = useRef(0)
+  /** A game seen in front that the destinations are not set to yet. */
+  const [gameSuggestion, setGameSuggestion] = useState<GameSuggestion | null>(null)
+  const [settingGame, setSettingGame] = useState(false)
+  /** The source selected on the stage and in the sources list. */
+  const [selectedSource, setSelectedSource] = useState<string | null>(null)
+  /**
+   * The source dialog: `target` is `'add'` or the id of the source being
+   * edited. `key` is new on every open, so a dialog reopened while the last one
+   * is still animating out starts clean instead of inheriting its half-filled
+   * form.
+   */
+  const [sourceModal, setSourceModal] = useState<{ key: number; target: string } | null>(null)
+  const sourceModalKey = useRef(0)
+  /** The pack dialog: exporting, or installing a pack that has been opened. */
+  const [packModal, setPackModal] = useState<{ opened: OpenedPack | null } | null>(null)
+  const openSourceModal = useCallback((target: string) => {
+    setSourceModal({ key: ++sourceModalKey.current, target })
+  }, [])
+  /** A studio edit that has been applied on screen but not yet written out. */
+  const studioSave = useRef<{ timer: number | null; pending: StudioConfig | null }>({
+    timer: null,
+    pending: null
+  })
+  // Read by listeners registered once at mount, which would otherwise only
+  // ever see the mode the app started in.
+  const studioMode = useRef(false)
+  const compositorVersion = useSyncExternalStore(compositor.subscribe, compositor.getVersion)
 
   const toast = useCallback((text: string, kind: 'ok' | 'err' = 'ok') => {
     const id = ++toastId.current
@@ -141,13 +194,127 @@ export default function App() {
     setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 3200)
   }, [])
 
+  /* ---------------- studio ---------------- */
+
+  /**
+   * Takes a config handed back by the main process.
+   *
+   * Studio edits are shown immediately and written a moment later, so a config
+   * returned in between still carries the studio as it was. Laying the pending
+   * edit back over it keeps a drag from snapping back mid-gesture.
+   */
+  const acceptConfig = useCallback((next: AppConfig) => {
+    const pending = studioSave.current.pending
+    setConfig(pending ? { ...next, studio: pending } : next)
+  }, [])
+
+  const flushStudio = useCallback(() => {
+    const save = studioSave.current
+    if (save.timer) clearTimeout(save.timer)
+    save.timer = null
+    const pending = save.pending
+    save.pending = null
+    if (pending) void window.hydracast.saveStudio(pending)
+  }, [])
+
+  /**
+   * Applies a studio edit now and saves it shortly after. Dragging a source or
+   * a fader produces dozens of edits a second; this turns them into one write.
+   */
+  const updateStudio = useCallback(
+    (next: StudioConfig, immediate = false) => {
+      setConfig((c) => (c ? { ...c, studio: next } : c))
+      const save = studioSave.current
+      save.pending = next
+      if (save.timer) clearTimeout(save.timer)
+      if (immediate) flushStudio()
+      else save.timer = window.setTimeout(flushStudio, 250)
+    },
+    [flushStudio]
+  )
+
+  useEffect(() => {
+    window.addEventListener('beforeunload', flushStudio)
+    return () => window.removeEventListener('beforeunload', flushStudio)
+  }, [flushStudio])
+
+  const studio = config?.studio
+  studioMode.current = !!studio?.enabled
+
+  // The compositor follows the config rather than being driven by the panels,
+  // so it keeps painting whichever of them happen to be on screen.
+  useEffect(() => {
+    if (!studio) return
+    if (studio.enabled) compositor.apply(studio)
+    else compositor.suspend()
+  }, [studio])
+
+  // A source's box hugs its content. When a capture opens, or a window changes
+  // shape, the box is pulled in to the picture so the selection outline and the
+  // snapping edges are the picture's own rather than a letterbox around it.
+  useEffect(() => {
+    if (!studio?.enabled) return
+    // In studio mode it is the scenes being arranged that are kept snug; what
+    // is on air is left exactly as it was pushed.
+    const view = editedStudio(studio)
+    const scene = activeScene(view)
+    let next = view
+    for (const source of scene.sources) {
+      if (!hugsItsContent(source)) continue
+      const natural = compositor.naturalSize(source)
+      if (!natural || hugsContent(source, natural.width, natural.height)) continue
+      const rect = containRect(source, natural.width, natural.height)
+      next = patchSource(next, scene.id, source.id, {
+        x: Math.round(rect.x),
+        y: Math.round(rect.y),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height)
+      })
+    }
+    if (next !== view) updateStudio(commitEdit(studio, next))
+  }, [studio, compositorVersion, updateStudio])
+
+  // The widgets draw from the same chat, activity and viewer data the panels
+  // show, so what is on stream always agrees with what is in the app.
+  useEffect(() => {
+    compositor.setFeed({
+      messages,
+      activity,
+      viewers: totalViewers(snapshot.viewers),
+      sessionStartedAt: snapshot.sessionStartedAt
+    })
+  }, [messages, activity, snapshot.viewers, snapshot.sessionStartedAt])
+
+  const submitSource = (source: SceneSource, keepOpen = false): void => {
+    if (!studio) return
+    const view = editedStudio(studio)
+    const scene = activeScene(view)
+    const exists = scene.sources.some((s) => s.id === source.id)
+    updateStudio(
+      commitEdit(
+        studio,
+        exists ? patchSource(view, scene.id, source.id, source) : addSource(view, scene.id, source)
+      )
+    )
+    setSelectedSource(source.id)
+    if (!keepOpen) setSourceModal(null)
+  }
+
   /* ---------------- bootstrap + subscriptions ---------------- */
 
   useEffect(() => {
     const api = window.hydracast
     void (async () => {
-      setConfig(await api.getConfig())
-      setSnapshot(await api.getSnapshot())
+      const loaded = await api.getConfig()
+      const current = await api.getSnapshot()
+      setConfig(loaded)
+      setSnapshot(current)
+      // A reload mid-broadcast leaves the encoder waiting on a recording that
+      // died with the old page; hand it a new one.
+      if (loaded.studio.enabled && current.studio.encoding) {
+        compositor.apply(loaded.studio)
+        void api.restartStudio()
+      }
       setMessages(await api.getChatHistory())
       setLogs(await api.getLogs())
       setActivity(await api.getActivity())
@@ -160,14 +327,24 @@ export default function App() {
     const offChat = api.onChatMessage((m) => setMessages((prev) => [...prev.slice(-499), m]))
     const offLog = api.onLog((l) => setLogs((prev) => [...prev.slice(-399), l]))
     const offActivity = api.onActivity((e) => setActivity((prev) => [...prev.slice(-399), e]))
-    const offConfig = api.onConfig(setConfig)
+    const offConfig = api.onConfig(acceptConfig)
+    const offEncode = api.onStudioEncode((generation) => {
+      if (generation > 0) compositor.startEncoding(generation)
+      else compositor.stopEncoding()
+    })
     const offWindow = api.onWindowState((s) => setMaximized(s.maximized))
-    const offPublish = api.onIngestPublish((publishing) =>
+    const offGame = api.onGameSuggestion(setGameSuggestion)
+    void api.getAccount().then(setAccount)
+    const offAccount = api.onAccount(setAccount)
+    const offPublish = api.onIngestPublish((publishing) => {
+      // In studio mode the publisher is Hydracast itself, and Go live has
+      // already said what is happening.
+      if (studioMode.current) return
       toast(
         publishing ? 'Streamlabs connected' : 'Streamlabs disconnected',
         publishing ? 'ok' : 'err'
       )
-    )
+    })
 
     return () => {
       offSnapshot()
@@ -175,10 +352,13 @@ export default function App() {
       offLog()
       offActivity()
       offConfig()
+      offEncode()
       offWindow()
+      offGame()
+      offAccount()
       offPublish()
     }
-  }, [toast])
+  }, [toast, acceptConfig])
 
   // Track unread chat while the user is on another view.
   useEffect(() => {
@@ -212,10 +392,16 @@ export default function App() {
     id: string,
     patch: Parameters<typeof window.hydracast.updatePlatform>[1]
   ) => {
-    setConfig(await window.hydracast.updatePlatform(id, patch))
+    acceptConfig(await window.hydracast.updatePlatform(id, patch))
   }
 
   const saveConfig = async (next: AppConfig) => {
+    // The whole config is about to be written, studio included, so a studio
+    // edit still waiting on its timer is superseded rather than replayed.
+    const save = studioSave.current
+    if (save.timer) clearTimeout(save.timer)
+    save.timer = null
+    save.pending = null
     setConfig(await window.hydracast.saveConfig(next))
     setIngestInfo(await window.hydracast.getIngestInfo())
     setFfmpegPath(await window.hydracast.getFfmpegPath())
@@ -225,11 +411,11 @@ export default function App() {
   }
 
   const addPlatform = async (kind: PlatformKind) => {
-    setConfig(await window.hydracast.addPlatform(kind))
+    acceptConfig(await window.hydracast.addPlatform(kind))
   }
 
   const removePlatform = async (id: string) => {
-    setConfig(await window.hydracast.removePlatform(id))
+    acceptConfig(await window.hydracast.removePlatform(id))
     toast('Destination removed')
   }
 
@@ -263,7 +449,7 @@ export default function App() {
   const disconnectAccount = async (id: string) => {
     setAuthBusy(id)
     try {
-      setConfig(await window.hydracast.disconnectAccount(id))
+      acceptConfig(await window.hydracast.disconnectAccount(id))
       toast('Account disconnected')
     } finally {
       setAuthBusy(null)
@@ -273,7 +459,7 @@ export default function App() {
   const refreshStreamKey = async (id: string) => {
     setAuthBusy(id)
     try {
-      setConfig(await window.hydracast.refreshStreamKey(id))
+      acceptConfig(await window.hydracast.refreshStreamKey(id))
       toast('Stream key refreshed')
     } finally {
       setAuthBusy(null)
@@ -285,6 +471,49 @@ export default function App() {
     (ids: string[], text: string) => window.hydracast.sendChat(ids, text),
     []
   )
+
+  const acceptGame = async (): Promise<void> => {
+    if (!gameSuggestion) return
+    const { game } = gameSuggestion
+    setSettingGame(true)
+    try {
+      const results = await window.hydracast.applyStreamInfo({ game })
+      const failed = results.filter((r) => !r.ok)
+      if (!results.length) toast('No connected destination can be updated', 'err')
+      else if (!failed.length) toast(`Game set to ${game}`)
+      else {
+        const done = results.length - failed.length
+        toast(`${failed[0].detail ?? 'One destination refused'}${done ? ` (${done} updated)` : ''}`, 'err')
+      }
+      // Whatever the outcome, the question has been answered.
+      if (failed.length === results.length) window.hydracast.declineGame(game)
+      setGameSuggestion(null)
+    } catch (err) {
+      toast((err as Error).message, 'err')
+    } finally {
+      setSettingGame(false)
+    }
+  }
+
+  const declineGame = (): void => {
+    if (!gameSuggestion) return
+    window.hydracast.declineGame(gameSuggestion.game)
+    setGameSuggestion(null)
+  }
+
+  const openPackModal = async (mode: 'export' | 'import'): Promise<void> => {
+    if (mode === 'export') {
+      setPackModal({ opened: null })
+      return
+    }
+    const result = await window.hydracast.openPack()
+    if (!result) return
+    if (result.error || !result.ticket || !result.pack) {
+      toast(result.error || 'This pack could not be read', 'err')
+      return
+    }
+    setPackModal({ opened: { ticket: result.ticket, pack: result.pack, bytes: result.bytes ?? 0 } })
+  }
 
   const copy = (text: string, label: string) => {
     void navigator.clipboard.writeText(text)
@@ -536,7 +765,22 @@ export default function App() {
     let body: JSX.Element | null = null
     let actions: JSX.Element | null = null
 
-    if (panel.id === 'preview') {
+    if (panel.id === 'preview' && config.studio.enabled) {
+      body = (
+        <StudioPreview
+          studio={config.studio}
+          selectedId={selectedSource}
+          onSelect={setSelectedSource}
+          onChange={updateStudio}
+          onAdd={() => openSourceModal('add')}
+          onEdit={openSourceModal}
+          broadcasting={snapshot.broadcasting}
+          encoding={snapshot.studio.encoding}
+          ingest={snapshot.ingest}
+          destinationCount={liveCount}
+        />
+      )
+    } else if (panel.id === 'preview') {
       body = (
         <PreviewPane
           ingest={snapshot.ingest}
@@ -546,6 +790,30 @@ export default function App() {
           destinationCount={liveCount}
         />
       )
+    } else if (panel.id === 'scenes') {
+      body = (
+        <StudioPanel
+          studio={config.studio}
+          selectedId={selectedSource}
+          onSelect={setSelectedSource}
+          onChange={updateStudio}
+          onAdd={() => openSourceModal('add')}
+          onEdit={openSourceModal}
+          onEnable={() => updateStudio({ ...config.studio, enabled: true }, true)}
+          onPack={(mode) => void openPackModal(mode)}
+        />
+      )
+      if (config.studio.enabled) {
+        actions = (
+          <button
+            className="btn sm ghost"
+            onClick={() => updateStudio({ ...config.studio, enabled: false }, true)}
+            title="Take the stream from Streamlabs or OBS instead of the built-in studio"
+          >
+            Use Streamlabs / OBS
+          </button>
+        )
+      }
     } else if (panel.id === 'destinations') {
       body = (
         <div className="platforms">
@@ -661,7 +929,13 @@ export default function App() {
           </span>
           <span className="pill">
             <span className={`dot ${snapshot.ingest.publishing ? 'live' : ''}`} />
-            {snapshot.ingest.publishing ? 'Streamlabs connected' : 'Awaiting encoder'}
+            {config.studio.enabled
+              ? snapshot.ingest.publishing
+                ? 'Studio encoding'
+                : 'Studio ready'
+              : snapshot.ingest.publishing
+                ? 'Streamlabs connected'
+                : 'Awaiting encoder'}
           </span>
           {snapshot.broadcasting && (
             <motion.span
@@ -734,6 +1008,17 @@ export default function App() {
           ))}
           <div className="spacer" />
           <button
+            className={`rail-btn ${account?.user ? 'signed-in' : ''} ${account?.sync === 'retrying' ? 'warn' : ''}`}
+            onClick={() => setAccountOpen(true)}
+            title={
+              account?.user
+                ? `Signed in as ${account.user.name}${account.sync === 'retrying' ? ' - backup is retrying' : ''}`
+                : 'Sign in to your Hydracast account'
+            }
+          >
+            <UserIcon size={19} />
+          </button>
+          <button
             className="rail-btn"
             onClick={() => {
               setFocusPlatform(null)
@@ -749,33 +1034,47 @@ export default function App() {
         <div className="main">
           {/* status bar */}
           <div className="panel statusbar">
-            <div className="endpoint">
-              <div>
-                <div className="endpoint-label">Streamlabs server</div>
-                <div className="endpoint-value">{ingestInfo.ingestUrl}</div>
+            {config.studio.enabled ? (
+              <div className="endpoint">
+                <div>
+                  <div className="endpoint-label">Source</div>
+                  <div className="endpoint-value">
+                    Built-in studio &middot; {config.studio.width}x{config.studio.height} &middot;{' '}
+                    {config.studio.fps} fps &middot; {config.studio.videoBitrate.toLocaleString()} kbps
+                  </div>
+                </div>
               </div>
-              <button
-                className="btn icon sm ghost"
-                onClick={() => copy(ingestInfo.ingestUrl, 'Server URL')}
-                title="Copy server URL"
-              >
-                <CopyIcon />
-              </button>
-            </div>
+            ) : (
+              <>
+                <div className="endpoint">
+                  <div>
+                    <div className="endpoint-label">Streamlabs server</div>
+                    <div className="endpoint-value">{ingestInfo.ingestUrl}</div>
+                  </div>
+                  <button
+                    className="btn icon sm ghost"
+                    onClick={() => copy(ingestInfo.ingestUrl, 'Server URL')}
+                    title="Copy server URL"
+                  >
+                    <CopyIcon />
+                  </button>
+                </div>
 
-            <div className="endpoint">
-              <div>
-                <div className="endpoint-label">Stream key</div>
-                <div className="endpoint-value">{ingestInfo.streamKey}</div>
-              </div>
-              <button
-                className="btn icon sm ghost"
-                onClick={() => copy(ingestInfo.streamKey, 'Stream key')}
-                title="Copy stream key"
-              >
-                <CopyIcon />
-              </button>
-            </div>
+                <div className="endpoint">
+                  <div>
+                    <div className="endpoint-label">Stream key</div>
+                    <div className="endpoint-value">{ingestInfo.streamKey}</div>
+                  </div>
+                  <button
+                    className="btn icon sm ghost"
+                    onClick={() => copy(ingestInfo.streamKey, 'Stream key')}
+                    title="Copy stream key"
+                  >
+                    <CopyIcon />
+                  </button>
+                </div>
+              </>
+            )}
 
             <div className="spacer" />
 
@@ -996,6 +1295,26 @@ export default function App() {
         )}
       </AnimatePresence>
 
+      {/* ---------------- studio source ---------------- */}
+      <AnimatePresence>
+        {sourceModal && (
+          <SourceModal
+            key={sourceModal.key}
+            studio={editedStudio(config.studio)}
+            source={
+              sourceModal.target === 'add'
+                ? null
+                : (activeScene(editedStudio(config.studio)).sources.find(
+                    (x) => x.id === sourceModal.target
+                  ) ?? null)
+            }
+            onClose={() => setSourceModal(null)}
+            onSubmit={(source) => submitSource(source)}
+            onApply={(source) => submitSource(source, true)}
+          />
+        )}
+      </AnimatePresence>
+
       {/* ---------------- account login ---------------- */}
       <AnimatePresence>
         {connecting && platforms.some((p) => p.id === connecting) && (
@@ -1011,9 +1330,71 @@ export default function App() {
         )}
       </AnimatePresence>
 
+      {/* ---------------- account ---------------- */}
+      <AnimatePresence>
+        {accountOpen && account && (
+          <AccountModal
+            account={account}
+            onClose={() => setAccountOpen(false)}
+            onToast={toast}
+            onInstall={(pack, paths) => {
+              const view = editedStudio(config.studio)
+              updateStudio(
+                commitEdit(config.studio, installPack(view, pack, paths, () => crypto.randomUUID(), false)),
+                true
+              )
+              toast(`${pack.name} added - ${pack.scenes.length} scene${pack.scenes.length === 1 ? '' : 's'}`)
+            }}
+          />
+        )}
+      </AnimatePresence>
+
+      {/* ---------------- packs ---------------- */}
+      <AnimatePresence>
+        {packModal && (
+          <PackModal
+            studio={editedStudio(config.studio)}
+            opened={packModal.opened}
+            onClose={() => setPackModal(null)}
+            onToast={toast}
+            onInstalled={(next, pack) => {
+              updateStudio(commitEdit(config.studio, next), true)
+              setPackModal(null)
+              toast(`${pack.name} added - ${pack.scenes.length} scene${pack.scenes.length === 1 ? '' : 's'}`)
+            }}
+          />
+        )}
+      </AnimatePresence>
+
       {/* ---------------- toasts ---------------- */}
       <div className="toasts">
         <AnimatePresence>
+          {gameSuggestion && (
+            <motion.div
+              key={`game-${gameSuggestion.game}`}
+              className="toast game-suggestion"
+              initial={{ opacity: 0, x: 40, scale: 0.95 }}
+              animate={{ opacity: 1, x: 0, scale: 1 }}
+              exit={{ opacity: 0, x: 40, scale: 0.95 }}
+              transition={{ type: 'spring', stiffness: 380, damping: 30 }}
+            >
+              <div className="game-suggestion-title">
+                <GamepadIcon size={16} />
+                Playing {gameSuggestion.game}?
+              </div>
+              <div className="game-suggestion-text" title={gameSuggestion.window}>
+                Set it as the game on {gameSuggestion.destinations.join(' and ') || 'your destinations'}.
+              </div>
+              <div className="game-suggestion-actions">
+                <button className="btn sm ghost" disabled={settingGame} onClick={declineGame}>
+                  Not now
+                </button>
+                <button className="btn sm primary" disabled={settingGame} onClick={() => void acceptGame()}>
+                  {settingGame ? 'Setting...' : 'Set game'}
+                </button>
+              </div>
+            </motion.div>
+          )}
           {toasts.map((t) => (
             <motion.div
               key={t.id}

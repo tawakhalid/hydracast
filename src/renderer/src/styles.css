@@ -1619,6 +1619,37 @@ select.input option {
   max-width: 340px;
 }
 
+.toast.game-suggestion {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  width: 320px;
+  padding: 13px 14px;
+  pointer-events: auto;
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.game-suggestion-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 700;
+}
+.game-suggestion-title svg {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+.game-suggestion-text {
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.game-suggestion-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
 .empty-state {
   display: flex;
   flex-direction: column;
@@ -2566,4 +2597,828 @@ select.input option {
   margin-top: 2px;
   font-size: 11.5px;
   color: var(--text-dim);
+}
+
+/* ============================================================
+   Studio - the stage, the docks and the source picker
+   ============================================================ */
+
+/* The stage is sized in script to the largest box of the canvas shape that
+   fits the panel, so canvas pixels map to screen pixels by one scale factor. */
+.studio-stage {
+  position: absolute;
+  outline: none;
+  cursor: default;
+  touch-action: none;
+}
+
+.studio-stage canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.studio-selection {
+  position: absolute;
+  box-shadow: 0 0 0 1.5px var(--accent), 0 0 0 2.5px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+}
+
+.studio-selection.locked {
+  box-shadow: 0 0 0 1.5px var(--text-faint);
+}
+
+.studio-handle {
+  position: absolute;
+  width: 11px;
+  height: 11px;
+  border-radius: 3px;
+  background: #fff;
+  box-shadow: 0 0 0 1.5px var(--accent), 0 2px 6px rgba(0, 0, 0, 0.5);
+  pointer-events: auto;
+}
+.studio-handle.nw {
+  left: -6px;
+  top: -6px;
+  cursor: nwse-resize;
+}
+.studio-handle.ne {
+  right: -6px;
+  top: -6px;
+  cursor: nesw-resize;
+}
+.studio-handle.sw {
+  left: -6px;
+  bottom: -6px;
+  cursor: nesw-resize;
+}
+.studio-handle.se {
+  right: -6px;
+  bottom: -6px;
+  cursor: nwse-resize;
+}
+
+/* Stands in for a source that has nothing to show yet. It is DOM over the
+   canvas, so the audience never sees it. */
+.studio-waiting {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  padding: 8px;
+  border: 1px dashed color-mix(in srgb, var(--warn) 60%, transparent);
+  background: color-mix(in srgb, var(--warn) 7%, transparent);
+  color: var(--warn);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: center;
+  overflow: hidden;
+  pointer-events: none;
+}
+.studio-waiting.loading {
+  border-color: var(--stroke-hi);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-faint);
+}
+
+.studio-docks {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.5fr) minmax(0, 1.1fr);
+}
+
+/* The stage scales to whatever room it is given, so unlike the video preview
+   it needs no floor - a floor only pushes part of the canvas out of sight. */
+.preview.studio-preview {
+  min-height: 90px;
+}
+
+.studio-dock {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.studio-dock + .studio-dock {
+  border-left: 1px solid var(--stroke);
+}
+
+.studio-dock-head {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-height: 36px;
+  padding: 4px 6px 4px 12px;
+  border-bottom: 1px solid var(--stroke);
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+.studio-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.studio-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 30px;
+  padding: 0 4px 0 9px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-dim);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.studio-row:hover {
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text);
+}
+.studio-row.active {
+  color: #fff;
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.studio-row.hidden-source .studio-row-name,
+.studio-row.hidden-source .studio-row-icon {
+  opacity: 0.45;
+}
+.studio-row .btn.icon.sm {
+  width: 24px;
+  height: 24px;
+}
+
+.studio-row-icon {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  color: var(--text-faint);
+}
+.studio-row.active .studio-row-icon {
+  color: inherit;
+}
+
+.studio-row-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.studio-flag {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 20px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+}
+
+.studio-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  margin: 4px;
+  padding: 14px 10px;
+  border-radius: var(--r-md);
+  border: 1px dashed var(--stroke-hi);
+  color: var(--text-faint);
+  font-size: 12px;
+  font-weight: 600;
+}
+.studio-empty:hover {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+}
+
+.studio-off {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 14px 16px;
+}
+.studio-off > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.studio-list.mixer {
+  gap: 10px;
+  padding: 10px 12px;
+}
+
+.mixer-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.mixer-strip.off .mixer-label,
+.mixer-strip.off .mixer-meter {
+  opacity: 0.45;
+}
+.mixer-strip input[type='range'] {
+  flex: none;
+  width: 100%;
+}
+.mixer-strip .btn.muted {
+  color: var(--live);
+}
+
+.mixer-strip-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+}
+.mixer-strip-head .btn.icon.sm {
+  width: 24px;
+  height: 24px;
+}
+
+.mixer-label {
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mixer-meter {
+  height: 5px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.mixer-meter span {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--ok), var(--warn));
+}
+
+.studio-check {
+  width: 15px;
+  height: 15px;
+  border-radius: 5px;
+  flex-shrink: 0;
+  background: rgba(0, 0, 0, 0.3);
+  box-shadow: inset 0 0 0 1px var(--stroke-hi);
+}
+.studio-check.on {
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  box-shadow: none;
+}
+
+.studio-flag.quiet {
+  color: var(--text-dim);
+  background: rgba(255, 255, 255, 0.07);
+}
+.studio-flag.live {
+  color: #fff;
+  background: var(--live);
+}
+
+/* ---- live / studio mode ---- */
+
+.studio-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.studio-mode {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  min-height: 40px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--stroke);
+}
+.studio-mode.drafting {
+  background: color-mix(in srgb, var(--warn) 7%, transparent);
+}
+.studio-mode .seg {
+  flex-shrink: 0;
+}
+.studio-mode .seg button {
+  flex: none;
+  padding: 0 14px;
+}
+.studio-mode .seg button.active {
+  background: color-mix(in srgb, var(--accent) 42%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.studio-mode.drafting .seg button.active {
+  background: color-mix(in srgb, var(--warn) 30%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 55%, transparent);
+}
+.studio-mode-note {
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--text-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.studio-mode .spacer {
+  flex: 1;
+}
+.studio-mode .btn {
+  flex-shrink: 0;
+}
+
+.pill.studio-mode-pill {
+  background: color-mix(in srgb, var(--warn) 85%, #000);
+  color: #1a1300;
+  font-weight: 700;
+}
+
+/* What is on air, kept in view while the stage shows the draft. */
+.studio-program {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  width: clamp(120px, 20%, 260px);
+  border-radius: 8px;
+  overflow: hidden;
+  background: #000;
+  box-shadow: 0 0 0 1.5px var(--live), 0 8px 24px rgba(0, 0, 0, 0.55);
+  pointer-events: none;
+  z-index: 2;
+}
+.studio-program-view canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.studio-program-tag {
+  position: absolute;
+  left: 6px;
+  top: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 20px;
+  font-size: 10px;
+  font-weight: 700;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.6);
+}
+
+/* ---- folders and drag-to-reorder ---- */
+
+.studio-row.nested {
+  margin-left: 18px;
+}
+.studio-row.dragging {
+  opacity: 0.4;
+}
+.studio-row.drop-above {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+.studio-row.drop-below {
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+.studio-row.drop-into {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+.studio-row .btn.studio-fold {
+  width: 18px;
+  margin-left: -5px;
+  margin-right: -4px;
+}
+.studio-fold svg {
+  transition: transform 0.14s ease;
+}
+.studio-fold.closed svg {
+  transform: rotate(-90deg);
+}
+.studio-count {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--text-faint);
+}
+
+/* ---- mixer: device picker and channel settings ---- */
+
+.studio-dock-head .btn.on,
+.mixer-strip-head .btn.on {
+  color: var(--accent);
+}
+
+.mixer-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex-shrink: 0;
+  padding: 8px;
+  border-radius: var(--r-md);
+  background: rgba(0, 0, 0, 0.22);
+  box-shadow: inset 0 0 0 1px var(--stroke);
+}
+.mixer-picker-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 2px;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+.mixer-picker-title:not(:first-child) {
+  margin-top: 6px;
+}
+.mixer-picker .hint {
+  margin-top: 6px;
+}
+.mixer-device {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 26px;
+  padding: 0 6px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  color: var(--text-dim);
+}
+.mixer-device:hover {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text);
+}
+.mixer-device.on {
+  color: var(--text);
+}
+
+.mixer-strip + .mixer-strip,
+.mixer-picker + .mixer-strip {
+  padding-top: 10px;
+  border-top: 1px solid var(--stroke);
+}
+
+.mixer-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px;
+  border-radius: var(--r-md);
+  background: rgba(0, 0, 0, 0.22);
+  box-shadow: inset 0 0 0 1px var(--stroke);
+}
+.mixer-setting {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-faint);
+}
+.mixer-setting .input.sm {
+  flex: none;
+  width: 100%;
+}
+.mixer-setting select.input.sm {
+  padding-right: 26px;
+  background-position: calc(100% - 15px) 12px, calc(100% - 10px) 12px;
+}
+.mixer-tick {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  color: var(--text-dim);
+}
+.mixer-tick:hover {
+  color: var(--text);
+}
+
+/* ---- scene transition ---- */
+
+.studio-transition {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.studio-transition label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+.studio-transition .input.sm {
+  flex: none;
+  width: 76px;
+}
+.studio-transition select.input.sm {
+  width: 132px;
+  padding-right: 26px;
+  background-position: calc(100% - 15px) 12px, calc(100% - 10px) 12px;
+}
+.studio-foot-file {
+  max-width: 150px;
+  justify-content: flex-start;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---- account ---- */
+
+.rail-btn.signed-in {
+  color: var(--ok);
+}
+.rail-btn.warn {
+  color: var(--warn);
+}
+.account-intro {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 18px 10px;
+  text-align: center;
+}
+.account-intro p {
+  margin: 0;
+  max-width: 420px;
+  color: var(--text-dim);
+}
+.account-code {
+  font-family: var(--mono);
+  font-size: 34px;
+  font-weight: 800;
+  letter-spacing: 0.2em;
+  padding: 14px 22px 14px 28px;
+  border-radius: var(--r-md);
+  background: rgba(0, 0, 0, 0.3);
+  box-shadow: inset 0 0 0 1px var(--stroke-hi);
+  user-select: text;
+}
+.account-sync {
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  font-size: 12.5px;
+  color: var(--text-dim);
+  background: color-mix(in srgb, var(--ok) 9%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ok) 28%, transparent);
+}
+.account-sync.retrying {
+  background: color-mix(in srgb, var(--warn) 9%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 32%, transparent);
+}
+.file-row.account-pack {
+  min-height: 40px;
+  padding: 4px 6px 4px 12px;
+}
+.file-row.account-pack .btn {
+  flex-shrink: 0;
+}
+
+/* ---- packs ---- */
+
+.modal.pack-modal {
+  width: min(620px, 100%);
+}
+.pack-summary {
+  grid-column: 1 / -1;
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.pack-summary p {
+  margin: 8px 0 0;
+  font-size: 12.5px;
+  color: var(--text-dim);
+  white-space: pre-wrap;
+}
+.pack-name {
+  font-size: 15px;
+  font-weight: 700;
+}
+.pack-scenes {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 4px 12px;
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+/* ---- source picker ---- */
+
+.modal.source-modal {
+  width: min(760px, 100%);
+}
+
+.source-group + .source-group {
+  margin-top: 6px;
+}
+
+.source-kinds {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 8px;
+}
+
+.source-kind {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  text-align: left;
+  background: rgba(255, 255, 255, 0.035);
+  box-shadow: inset 0 0 0 1px var(--stroke);
+  transition: background 0.16s ease, box-shadow 0.16s ease;
+}
+.source-kind:hover {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 50%, transparent);
+}
+.source-kind > span:last-child {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.source-kind-icon {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  border-radius: 10px;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.source-kind-name {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+/* Settings sit two to a row; anything that needs the width asks for it. */
+.source-form {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  column-gap: 14px;
+}
+.source-form .field {
+  min-width: 0;
+}
+.source-form .field.wide,
+.source-form .wide {
+  grid-column: 1 / -1;
+}
+
+.file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.file-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  padding: 0 4px 0 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.035);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.file-row span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.capture-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 9px;
+  max-height: 330px;
+  overflow-y: auto;
+  padding: 2px;
+}
+
+.capture-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px;
+  border-radius: var(--r-md);
+  background: rgba(255, 255, 255, 0.035);
+  box-shadow: inset 0 0 0 1px var(--stroke);
+  min-width: 0;
+}
+.capture-tile:hover {
+  background: rgba(255, 255, 255, 0.07);
+}
+.capture-tile.on {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+
+.capture-thumb {
+  display: grid;
+  place-items: center;
+  aspect-ratio: 16 / 9;
+  border-radius: 7px;
+  background: #000;
+  overflow: hidden;
+}
+.capture-thumb img {
+  max-width: 100%;
+  max-height: 100%;
+  display: block;
+}
+
+.capture-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+
+textarea.input {
+  height: auto;
+  padding: 9px 12px;
+  resize: vertical;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.color-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 38px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+.color-field input[type='color'] {
+  width: 46px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid var(--stroke-hi);
+  border-radius: 8px;
+  background: none;
+  cursor: pointer;
+}
+
+/* The docks need room for a few rows each, so this panel holds a floor instead
+   of being squeezed to its title bar when the window is short. */
+.panel-frame.panel-scenes:not(.collapsed) {
+  min-height: 196px;
+}
+
+/* The button comes before the explanation so that, in a short preview, it is
+   the explanation that falls off the bottom. */
+.preview-idle.studio-idle {
+  gap: 10px;
+  padding: 16px;
+  overflow: hidden;
 }
