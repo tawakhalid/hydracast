@@ -988,9 +988,17 @@ export default function StudioPanel({
               <select
                 className="input sm"
                 value={studio.collection.id}
+                title="Switch collection - right-click for more"
                 onChange={(e) => {
                   onChange(switchCollection(studio, e.target.value), true)
                   onSelect(null)
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault()
+                  setMenu({ x: e.clientX, y: e.clientY, items: collectionMenu() })
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'F2') setRenamingCollection(true)
                 }}
               >
                 {collections.map((c) => (
@@ -999,6 +1007,15 @@ export default function StudioPanel({
                   </option>
                 ))}
               </select>
+            )}
+            {!renamingCollection && (
+              <button
+                className="btn icon sm ghost"
+                title="Rename this collection"
+                onClick={() => setRenamingCollection(true)}
+              >
+                <PenIcon size={13} />
+              </button>
             )}
             <button
               className="btn icon sm ghost"
