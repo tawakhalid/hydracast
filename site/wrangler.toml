@@ -35,12 +35,9 @@ migrations_dir = "migrations"
 
 # The pack files and their preview images. Create it once with
 # `wrangler r2 bucket create hydracast-packs`.
-# Switched off until Cloudflare lets the account use R2 (error 10136 on deploy,
-# 2026-10-02). The site runs without it; uncomment these three lines and deploy
-# again once a file can be uploaded to the bucket in the dashboard.
-# [[r2_buckets]]
-# binding = "PACKS"
-# bucket_name = "hydracast-packs"
+[[r2_buckets]]
+binding = "PACKS"
+bucket_name = "hydracast-packs"
 
 # Selling. PAYPAL_CLIENT_ID and PAYPAL_CLIENT_SECRET are secrets
 # (`wrangler secret put`); until both are set every pack is free.
