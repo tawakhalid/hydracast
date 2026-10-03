@@ -72,6 +72,8 @@ const CATEGORIES: Record<string, string> = {
 
 const PAGE_SIZE = 24
 const MAX_PREVIEW_BYTES = 2 * 1024 * 1024
+/** A preview video: long enough for a pack to show what moves, short enough to load quickly. */
+const MAX_VIDEO_BYTES = 12 * 1024 * 1024
 /** How many packs one person may have waiting for review. */
 const MAX_PENDING = 10
 /** The kinds of file a pack may carry - the ones Hydracast will write out. */
@@ -92,6 +94,8 @@ interface PackRow {
   has_transition: number
   bytes: number
   preview_type: string
+  /** The preview video's type, or empty when the pack has none. */
+  preview_video: string
   /** `withdrawn`: taken off sale by its creator, kept for those who bought it. */
   status: 'pending' | 'approved' | 'rejected' | 'withdrawn'
   price_cents: number
@@ -107,6 +111,7 @@ const PACK_COLUMNS = `packs.*, users.name AS owner_name, users.avatar AS owner_a
 
 const fileKey = (id: string): string => `packs/${id}.${PACK_EXTENSION}`
 const previewKey = (id: string): string => `previews/${id}`
+const videoKey = (id: string): string => `previews/${id}.video`
 
 const list = (json: string): string[] => {
   try {
@@ -127,6 +132,13 @@ function imageType(bytes: Uint8Array): string | null {
   if (starts(0x52, 0x49, 0x46, 0x46) && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) {
     return 'image/webp'
   }
+  return null
+}
+
+/** What kind of video these bytes are: WebM (EBML) or MP4 (an `ftyp` box first). */
+function videoType(bytes: Uint8Array): string | null {
+  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) return 'video/webm'
+  if (String.fromCharCode(...bytes.slice(4, 8)) === 'ftyp') return 'video/mp4'
   return null
 }
 
@@ -151,7 +163,10 @@ function hostsOf(pack: Pack): string[] {
 
 const card = (pack: PackRow): Safe => html`
   <a class="card" href="/packs/${pack.id}">
-    <img class="shot" src="/packs/${pack.id}/preview" alt="" loading="lazy" />
+    <div class="frame">
+      <img class="shot" src="/packs/${pack.id}/preview" alt="" loading="lazy" />
+      ${pack.preview_video ? html`<span class="badge" title="Has a preview video">&#9654; Video</span>` : ''}
+    </div>
     <div class="meta">
       <div class="name">${pack.name}</div>
       <div class="by">
@@ -266,10 +281,44 @@ async function packPage(env: Env, pack: PackRow, viewer: Viewer | null, notice?:
                 Paid through PayPal. It is added to your account and used from inside Hydracast, on up
                 to ${MAX_DEVICES} of your PCs.
               </p>`
+  // Muted so it may start by itself, and with controls so the sound can be turned on.
+  const shown = pack.preview_video
+    ? html`<video
+        class="shot"
+        src="/packs/${pack.id}/video"
+        poster="/packs/${pack.id}/preview"
+        autoplay
+        muted
+        loop
+        playsinline
+        controls
+        preload="metadata"
+        aria-label="Preview video of ${pack.name}"
+      ></video>`
+    : html`<img class="shot" src="/packs/${pack.id}/preview" alt="Preview of ${pack.name}" />`
+  const editVideo =
+    mine || viewer?.admin
+      ? html`<div class="box">
+          <form class="stack" method="post" action="/packs/${pack.id}/video" enctype="multipart/form-data">
+            <label
+              >${pack.preview_video ? 'Replace the preview video' : 'Add a preview video'}
+              <span class="hint">WebM or MP4, up to ${MAX_VIDEO_BYTES / 1024 / 1024} MB. Shows what moves - alerts, transitions, animated scenes.</span>
+              <input name="video" type="file" accept="video/webm,video/mp4" required />
+            </label>
+            <button>Upload video</button>
+          </form>
+          ${pack.preview_video
+            ? html`<form method="post" action="/packs/${pack.id}/video" enctype="multipart/form-data" style="margin-top:10px">
+                <input type="hidden" name="remove" value="1" />
+                <button class="link">Remove the video</button>
+              </form>`
+            : ''}
+        </div>`
+      : ''
   const body = html`
     <div class="detail">
       <div>
-        <img class="shot" src="/packs/${pack.id}/preview" alt="Preview of ${pack.name}" />
+        ${shown}
         <h2>About this pack</h2>
         <p class="desc">${pack.description || 'The creator has not written a description.'}</p>
       </div>
@@ -303,6 +352,7 @@ async function packPage(env: Env, pack: PackRow, viewer: Viewer | null, notice?:
             <dd>${pack.downloads}</dd>
           </dl>
         </div>
+        ${editVideo}
         ${mine || viewer?.admin
           ? html`<div class="box">
               <form method="post" action="/packs/${pack.id}/delete">
@@ -396,6 +446,11 @@ async function uploadPage(env: Env, viewer: Viewer, error = ''): Promise<Respons
       <label
         >Preview image <span class="hint">A screenshot of it in use. PNG, JPEG or WebP, up to 2 MB, 16:9 looks best.</span>
         <input name="preview" type="file" accept="image/png,image/jpeg,image/webp" required />
+      </label>
+      <label
+        >Preview video
+        <span class="hint">Optional. A short clip of it moving - alerts going off, a transition, an animated scene. WebM or MP4, up to ${MAX_VIDEO_BYTES / 1024 / 1024} MB.</span>
+        <input name="video" type="file" accept="video/webm,video/mp4" />
       </label>
       <label
         >What kind of pack is it?
@@ -666,7 +721,7 @@ async function upload(request: Request, env: Env, viewer: Viewer): Promise<Respo
   }
   const limit = maxPackMb(env) * 1024 * 1024
   // Refused on its declared size before any of it is read.
-  if (Number(request.headers.get('content-length') ?? 0) > limit + MAX_PREVIEW_BYTES + 65536) {
+  if (Number(request.headers.get('content-length') ?? 0) > limit + MAX_PREVIEW_BYTES + MAX_VIDEO_BYTES + 65536) {
     return uploadPage(env, viewer, `That pack is over the ${maxPackMb(env)} MB limit.`)
   }
   const waiting = await env.DB.prepare("SELECT COUNT(*) AS n FROM packs WHERE owner_id = ? AND status = 'pending'")
@@ -692,6 +747,8 @@ async function upload(request: Request, env: Env, viewer: Viewer): Promise<Respo
   const previewBytes = new Uint8Array(await preview.arrayBuffer())
   const previewType = imageType(previewBytes)
   if (!previewType) return uploadPage(env, viewer, 'The preview has to be a PNG, JPEG or WebP image.')
+  const video = await readVideo(form.get('video'))
+  if (typeof video === 'string') return uploadPage(env, viewer, video)
 
   const text = await file.text()
   let raw: unknown
@@ -724,10 +781,11 @@ async function upload(request: Request, env: Env, viewer: Viewer): Promise<Respo
   const id = crypto.randomUUID()
   await env.PACKS.put(fileKey(id), text, { httpMetadata: { contentType: 'application/octet-stream' } })
   await env.PACKS.put(previewKey(id), previewBytes, { httpMetadata: { contentType: previewType } })
+  if (video) await env.PACKS.put(videoKey(id), video.bytes, { httpMetadata: { contentType: video.type } })
   await env.DB.prepare(
     `INSERT INTO packs (id, owner_id, name, description, category, tags, canvas_w, canvas_h, scenes, hosts,
-       files, has_transition, bytes, preview_type, status, created_at, price_cents)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+       files, has_transition, bytes, preview_type, status, created_at, price_cents, preview_video)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
   )
     .bind(
       id,
@@ -745,10 +803,51 @@ async function upload(request: Request, env: Env, viewer: Viewer): Promise<Respo
       file.size,
       previewType,
       Date.now(),
-      price
+      price,
+      video?.type ?? ''
     )
     .run()
   return redirect(`/packs/${id}?sent=1`)
+}
+
+/**
+ * A preview video from a form: nothing when none was chosen, the reason when
+ * it will not do, else its bytes and type - judged by its contents, not its name.
+ */
+async function readVideo(field: unknown): Promise<{ bytes: Uint8Array; type: string } | null | string> {
+  if (!(field instanceof File) || !field.size) return null
+  if (field.size > MAX_VIDEO_BYTES) return `The preview video is over ${MAX_VIDEO_BYTES / 1024 / 1024} MB.`
+  const bytes = new Uint8Array(await field.arrayBuffer())
+  const type = videoType(bytes)
+  return type ? { bytes, type } : 'The preview video has to be a WebM or MP4 file.'
+}
+
+/** Adds, replaces or removes a pack's preview video. Its owner's to change, or a reviewer's. */
+async function changeVideo(request: Request, env: Env, viewer: Viewer, id: string): Promise<Response> {
+  const pack = await getPack(env, id)
+  if (!pack) return notFound(viewer)
+  if (!viewer.admin && pack.owner_id !== viewer.id) return forbidden(viewer)
+  if (env.PACKS === NO_STORAGE) return packPage(env, pack, viewer, 'File storage for the site is still being set up.', true)
+  if (Number(request.headers.get('content-length') ?? 0) > MAX_VIDEO_BYTES + 65536) {
+    return packPage(env, pack, viewer, `The preview video is over ${MAX_VIDEO_BYTES / 1024 / 1024} MB.`, true)
+  }
+  let form: FormData
+  try {
+    form = await request.formData()
+  } catch {
+    return packPage(env, pack, viewer, 'That upload could not be read. Try again.', true)
+  }
+  if (form.get('remove')) {
+    await env.PACKS.delete(videoKey(id))
+    await env.DB.prepare("UPDATE packs SET preview_video = '' WHERE id = ?").bind(id).run()
+    return packPage(env, { ...pack, preview_video: '' }, viewer, 'The preview video was removed.')
+  }
+  const video = await readVideo(form.get('video'))
+  if (!video) return packPage(env, pack, viewer, 'Choose a video to upload.', true)
+  if (typeof video === 'string') return packPage(env, pack, viewer, video, true)
+  await env.PACKS.put(videoKey(id), video.bytes, { httpMetadata: { contentType: video.type } })
+  await env.DB.prepare('UPDATE packs SET preview_video = ? WHERE id = ?').bind(video.type, id).run()
+  return packPage(env, { ...pack, preview_video: video.type }, viewer, 'Preview video saved.')
 }
 
 async function removePack(env: Env, viewer: Viewer, id: string): Promise<Response> {
@@ -764,7 +863,7 @@ async function removePack(env: Env, viewer: Viewer, id: string): Promise<Respons
     done = 'taken off sale; those who bought it keep it'
   } else {
     await env.DB.prepare('DELETE FROM packs WHERE id = ?').bind(id).run()
-    await env.PACKS.delete([fileKey(id), previewKey(id)])
+    await env.PACKS.delete([fileKey(id), previewKey(id), videoKey(id)])
   }
   const said = `${pack.name} was ${done}.`
   return viewer.id === pack.owner_id ? accountPage(env, viewer, said) : adminPage(env, viewer, said)
@@ -822,6 +921,44 @@ async function previewImage(env: Env, viewer: Viewer | null, id: string): Promis
   })
 }
 
+/**
+ * A pack's preview video. Answered in parts when asked for a range, which is
+ * how a video element seeks and loops - Safari will not play one without it.
+ */
+async function previewVideo(request: Request, env: Env, viewer: Viewer | null, id: string): Promise<Response> {
+  const pack = await getPack(env, id)
+  if (!pack || !pack.preview_video || !(maySee(pack, viewer) || (viewer && (await owns(env, viewer.id, pack))))) {
+    return new Response('Not found', { status: 404 })
+  }
+  const headers: Record<string, string> = {
+    'content-type': pack.preview_video,
+    'accept-ranges': 'bytes',
+    'x-content-type-options': 'nosniff',
+    'cache-control': pack.status === 'approved' ? 'public, max-age=3600' : 'no-store'
+  }
+  const range = /^bytes=(\d*)-(\d*)$/.exec(request.headers.get('range') ?? '')
+  if (!range || (!range[1] && !range[2])) {
+    const object = await env.PACKS.get(videoKey(id))
+    if (!object) return new Response('Not found', { status: 404 })
+    return new Response(object.body, { headers: { ...headers, 'content-length': String(object.size) } })
+  }
+  const head = await env.PACKS.head(videoKey(id))
+  if (!head) return new Response('Not found', { status: 404 })
+  const size = head.size
+  // "bytes=-500" is the last 500 bytes; "bytes=500-" from 500 to the end.
+  const start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]))
+  const end = range[1] && range[2] ? Math.min(Number(range[2]), size - 1) : size - 1
+  if (start > end || start >= size) {
+    return new Response(null, { status: 416, headers: { ...headers, 'content-range': `bytes */${size}` } })
+  }
+  const object = await env.PACKS.get(videoKey(id), { range: { offset: start, length: end - start + 1 } })
+  if (!object) return new Response('Not found', { status: 404 })
+  return new Response(object.body, {
+    status: 206,
+    headers: { ...headers, 'content-range': `bytes ${start}-${end}/${size}`, 'content-length': String(end - start + 1) }
+  })
+}
+
 /** The catalogue as data, for Hydracast to browse from inside the app one day. */
 async function apiPacks(request: Request, env: Env): Promise<Response> {
   const origin = new URL(request.url).origin
@@ -841,6 +978,7 @@ async function apiPacks(request: Request, env: Env): Promise<Response> {
       currency: currencyOf(env),
       page: `${origin}/packs/${pack.id}`,
       preview: `${origin}/packs/${pack.id}/preview`,
+      video: pack.preview_video ? `${origin}/packs/${pack.id}/video` : null,
       download: pack.price_cents ? null : `${origin}/packs/${pack.id}/download`
     })),
     { headers: { 'access-control-allow-origin': '*', 'cache-control': 'public, max-age=60' } }
@@ -1338,10 +1476,11 @@ export default {
           : beginOAuth(request, env, name, safeNext(url.searchParams.get('next')))
       }
 
-      const pack = /^\/packs\/([0-9a-f-]{36})(\/download|\/preview)?$/.exec(path)
+      const pack = /^\/packs\/([0-9a-f-]{36})(\/download|\/preview|\/video)?$/.exec(path)
       if (pack) {
         if (pack[2] === '/download') return download(env, viewer, pack[1], ctx)
         if (pack[2] === '/preview') return previewImage(env, viewer, pack[1])
+        if (pack[2] === '/video') return previewVideo(request, env, viewer, pack[1])
         const row = await getPack(env, pack[1])
         // A pack taken off sale is still there for the accounts that bought it.
         if (!row || !(maySee(row, viewer) || (viewer && (await owns(env, viewer.id, row))))) return notFound(viewer)
@@ -1385,6 +1524,8 @@ export default {
       if (pay) return viewer.admin ? payOut(env, viewer, pay[1]) : forbidden(viewer)
       const remove = /^\/packs\/([0-9a-f-]{36})\/delete$/.exec(path)
       if (remove) return removePack(env, viewer, remove[1])
+      const clip = /^\/packs\/([0-9a-f-]{36})\/video$/.exec(path)
+      if (clip) return changeVideo(request, env, viewer, clip[1])
       const decide = /^\/admin\/packs\/([0-9a-f-]{36})$/.exec(path)
       if (decide) return viewer.admin ? review(request, env, viewer, decide[1]) : forbidden(viewer)
       return notFound(viewer)

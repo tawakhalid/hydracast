@@ -85,9 +85,10 @@ export function respond(content: Safe, status = 200, headers: Record<string, str
     headers: {
       'content-type': 'text/html; charset=utf-8',
       // No scripts, no frames, forms only to ourselves. Avatars come from the
-      // sign-in providers, hence images from any https origin.
+      // sign-in providers, hence images from any https origin. Preview videos
+      // are only ever our own.
       'content-security-policy':
-        "default-src 'none'; img-src 'self' https: data:; style-src 'self'; form-action 'self' https://www.paypal.com https://www.sandbox.paypal.com; base-uri 'none'; frame-ancestors 'none'",
+        "default-src 'none'; img-src 'self' https: data:; media-src 'self'; style-src 'self'; form-action 'self' https://www.paypal.com https://www.sandbox.paypal.com; base-uri 'none'; frame-ancestors 'none'",
       'x-content-type-options': 'nosniff',
       'referrer-policy': 'same-origin',
       'cache-control': 'no-store',
@@ -145,13 +146,16 @@ h2 { font-size: 17px; margin: 28px 0 12px; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 18px; }
 .card { display: block; border-radius: 14px; overflow: hidden; background: var(--panel); border: 1px solid var(--stroke); transition: transform .15s ease, border-color .15s ease; }
 .card:hover { transform: translateY(-3px); border-color: rgba(124,92,255,.55); }
+.card .frame { position: relative; }
 .card .shot { aspect-ratio: 16 / 9; width: 100%; object-fit: cover; display: block; background: #000; }
+.card .badge { position: absolute; left: 10px; bottom: 10px; padding: 3px 9px; border-radius: 20px; font-size: 12px; font-weight: 700; color: #fff; background: rgba(11,13,23,.78); border: 1px solid rgba(255,255,255,.18); }
 .card .meta { padding: 12px 14px 14px; }
 .card .name { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .card .by { color: var(--faint); font-size: 13px; display: flex; justify-content: space-between; gap: 8px; }
 .empty { padding: 60px 20px; text-align: center; color: var(--faint); border: 1px dashed var(--stroke); border-radius: 14px; }
 .detail { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(280px, 1fr); gap: 28px; }
 .detail .shot { width: 100%; border-radius: 14px; border: 1px solid var(--stroke); background: #000; }
+video.shot { display: block; aspect-ratio: 16 / 9; }
 .box { padding: 18px; border-radius: 14px; background: var(--panel); border: 1px solid var(--stroke); }
 .box + .box { margin-top: 16px; }
 .facts { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 0; font-size: 14px; }

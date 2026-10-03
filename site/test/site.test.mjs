@@ -58,7 +58,7 @@ const mf = new Miniflare({
 })
 
 let db = await mf.getD1Database('DB')
-const schema = ['0001_init.sql', '0002_shop.sql'].map((f) => fs.readFileSync(path.join(here, '..', 'migrations', f), 'utf-8')).join(';')
+const schema = ['0001_init.sql', '0002_shop.sql', '0003_preview_video.sql'].map((f) => fs.readFileSync(path.join(here, '..', 'migrations', f), 'utf-8')).join(';')
 for (const statement of schema.replace(/--.*$/gm, '').split(';').map((s) => s.trim()).filter(Boolean)) {
   await db.prepare(statement).run()
 }
@@ -88,7 +88,7 @@ function browser() {
   const form = (fields) => new URLSearchParams(fields)
   return {
     jar,
-    get: (target) => send(target),
+    get: (target, headers) => send(target, { headers }),
     post: (target, fields, extra = {}) =>
       send(target, { method: 'POST', body: fields instanceof FormData ? fields : form(fields), ...extra }),
     /** Goes through a provider's sign-in as the person `who`. */
@@ -219,6 +219,9 @@ try {
   check('a preview that is not an image is refused', (await (await ada.post('/upload', uploadForm(makePack(), new TextEncoder().encode('<svg onload=alert(1)>')))).text()).includes('PNG, JPEG or WebP'))
   const big = makePack({ assets: { a1: { name: 'big.png', data: 'A'.repeat(1_200_000) } } })
   check('a pack over the size limit is refused', (await (await ada.post('/upload', uploadForm(big))).text()).includes('over the 1 MB limit'))
+  const fakeVideo = uploadForm(makePack())
+  fakeVideo.set('video', new File([new TextEncoder().encode('<html>not a video</html>')], 'clip.webm', { type: 'video/webm' }))
+  check('a preview video that is not one is refused', (await (await ada.post('/upload', fakeVideo)).text()).includes('WebM or MP4'))
   check('nothing refused was stored', (await db.prepare('SELECT COUNT(*) AS n FROM packs').first()).n === 0)
 
   const sent = await ada.post('/upload', uploadForm(makePack()))
@@ -284,6 +287,39 @@ try {
   const feed = await (await visitor.get('/api/packs')).json()
   check('the catalogue feed lists it with its links', feed.length === 1 && feed[0].download === `${ORIGIN}${packPath}/download` && feed[0].creator === 'Ada iL/i')
   check('its creator\'s page lists it', (await (await visitor.get(`/u/${await ada.userId()}`)).text()).includes(packPath))
+
+  // ---- preview videos --------------------------------------------------------
+  // The start of a WebM file, then enough after it to ask for parts of.
+  const webm = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, ...Array.from({ length: 996 }, (_, i) => i % 251)])
+  const videoForm = (bytes, name = 'clip.webm') => {
+    const form = new FormData()
+    form.set('video', new File([bytes], name, { type: 'video/webm' }))
+    return form
+  }
+  check('a pack without a video shows its picture', !(await (await visitor.get(packPath)).text()).includes('<video') && (await visitor.get(`${packPath}/video`)).status === 404)
+  check('only its owner or a reviewer can add a video', (await stranger.post(`${packPath}/video`, videoForm(webm))).status === 403)
+  check('something that is not a video is refused', (await (await ada.post(`${packPath}/video`, videoForm(new TextEncoder().encode('MZ...'), 'clip.mp4'))).text()).includes('WebM or MP4'))
+  check('its owner sees where to add one', (await (await ada.get(packPath)).text()).includes('Add a preview video'))
+  check('and can', (await (await ada.post(`${packPath}/video`, videoForm(webm))).text()).includes('Preview video saved'))
+  const shownPage = await visitor.get(packPath)
+  const shownText = await shownPage.text()
+  check('the pack page plays it, muted and looping, over the picture', /<video[^>]*src="\/packs\/[0-9a-f-]{36}\/video"[^>]*autoplay[^>]*muted[^>]*loop/.test(shownText.replace(/\s+/g, ' ')) && shownText.includes(`poster="${packPath}/preview"`))
+  check('which the page allows', (shownPage.headers.get('content-security-policy') ?? '').includes("media-src 'self'"))
+  check('the catalogue card says it has a video', (await (await visitor.get('/packs')).text()).includes('&#9654; Video'))
+  const whole = await visitor.get(`${packPath}/video`)
+  check('the video is served whole, as what it is', whole.status === 200 && whole.headers.get('content-type') === 'video/webm' && (await whole.arrayBuffer()).byteLength === 1000 && whole.headers.get('accept-ranges') === 'bytes')
+  const part = await visitor.get(`${packPath}/video`, { range: 'bytes=10-19' })
+  const partBytes = new Uint8Array(await part.arrayBuffer())
+  check('and in parts, which is how a player seeks', part.status === 206 && part.headers.get('content-range') === 'bytes 10-19/1000' && partBytes.length === 10 && partBytes[0] === webm[10])
+  const tail = await visitor.get(`${packPath}/video`, { range: 'bytes=-5' })
+  check('including the last few bytes', tail.status === 206 && tail.headers.get('content-range') === 'bytes 995-999/1000')
+  check('a range past the end is refused', (await visitor.get(`${packPath}/video`, { range: 'bytes=5000-' })).status === 416)
+  check('the catalogue feed links the video', (await (await visitor.get('/api/packs')).json())[0].video === `${ORIGIN}${packPath}/video`)
+  const removeForm = new FormData()
+  removeForm.set('remove', '1')
+  await ada.post(`${packPath}/video`, removeForm)
+  check('its owner can remove it again', !(await (await visitor.get(packPath)).text()).includes('<video') && (await visitor.get(`${packPath}/video`)).status === 404)
+  await ada.post(`${packPath}/video`, videoForm(webm))
 
   // ---- leaving ---------------------------------------------------------------
   await ada.post('/account', { name: 'Ada Lovelace' })
