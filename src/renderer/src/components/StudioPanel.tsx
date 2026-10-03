@@ -860,6 +860,13 @@ export default function StudioPanel({
               >
                 {transition.path ? transition.path.split(/[\\/]/).pop() : 'Choose video...'}
               </button>
+              <button
+                className="btn sm ghost"
+                title="Stop using this stinger - scenes change with a cut"
+                onClick={() => setTransition({ kind: 'cut', path: '' })}
+              >
+                Remove
+              </button>
               <label title="How far into the video the scene underneath changes">
                 <span>Cut at, ms</span>
                 <input

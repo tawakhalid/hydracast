@@ -1592,11 +1592,15 @@ export default function App() {
             onToast={toast}
             onInstall={(pack, paths) => {
               const view = editedStudio(config.studio)
-              updateStudio(
-                commitEdit(config.studio, installPack(view, pack, paths, () => crypto.randomUUID(), false)),
-                true
+              // A pack that brings a transition replaces the one in use.
+              const next = installPack(view, pack, paths, () => crypto.randomUUID(), true)
+              updateStudio(commitEdit(config.studio, next), true)
+              const scenes = `${pack.scenes.length} scene${pack.scenes.length === 1 ? '' : 's'}`
+              toast(
+                next.transition !== view.transition
+                  ? `${pack.name} added - ${scenes} and its transition`
+                  : `${pack.name} added - ${scenes}`
               )
-              toast(`${pack.name} added - ${pack.scenes.length} scene${pack.scenes.length === 1 ? '' : 's'}`)
             }}
             onRestore={(scenes, activeSceneId, name) => {
               const copied = copyScenes(scenes, activeSceneId, () => crypto.randomUUID())

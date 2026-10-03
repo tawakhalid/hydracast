@@ -144,6 +144,10 @@ void (async () => {
   const installed = installPack(structuredClone(DEFAULT_STUDIO), pack, paths, () => `id-${++n}`, false)
   const logo = installed.scenes[1].sources.find((s) => s.name === 'Logo') as SceneSource
   check('an installed library pack points its sources at the vault', logo.path === paths.a1)
+  const stung = { ...pack, transition: { kind: 'stinger' as const, durationMs: 400, path: 'asset:a1', cutMs: 650, volume: 0.8, monitor: 'both' as const } }
+  const oldSting = { ...structuredClone(DEFAULT_STUDIO), transition: { kind: 'stinger' as const, durationMs: 300, path: 'C:\\old\\sting.webm', cutMs: 1000, volume: 1, monitor: 'off' as const } }
+  const swapped = installPack(oldSting, stung, paths, () => `id-${++n}`, true).transition
+  check('a library pack with a stinger replaces the one in use', swapped.path === paths.a1 && swapped.cutMs === 650 && swapped.monitor === 'both')
   let mixed = addSource(installed, installed.scenes[1].id, { ...logo, id: 'own', name: 'Mine', path: 'C:\\art\\mine.png' })
   mixed = { ...mixed, transition: { kind: 'stinger', durationMs: 400, path: vaultPath(PACK, 'a9', 's.webm'), cutMs: 500 } }
   const exported = buildPack(mixed, [installed.scenes[1].id], { name: 'Resold', author: 'x', description: '' }, true)
