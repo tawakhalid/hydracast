@@ -39,6 +39,13 @@ migrations_dir = "migrations"
 binding = "PACKS"
 bucket_name = "hydracast-packs"
 
+# Email, for password reset links: Cloudflare Email Service. Onboard the
+# domain first (dashboard > Compute > Email Service > Email Sending), which
+# adds its SPF, DKIM and DMARC records. Mail comes from no-reply@ the site's
+# domain unless MAIL_FROM (a var) says otherwise.
+[[send_email]]
+name = "EMAIL"
+
 # Selling. PAYPAL_CLIENT_ID and PAYPAL_CLIENT_SECRET are secrets
 # (`wrangler secret put`); until both are set every pack is free.
 # PAYPAL_ENV = "live" takes real money - anything else is PayPal's sandbox.

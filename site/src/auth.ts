@@ -4,9 +4,9 @@
  * Someone signs in with Twitch, Google or Kick, or with an email and a
  * password. Each of those opens one account, and an account can have several
  * attached. They are never merged by email address: a password account's
- * address is unproven - there is no mail service to prove it with - so
- * treating a matching address as "the same person" would hand an account to
- * whoever typed it first.
+ * address is not proven when the account is made, so treating a matching
+ * address as "the same person" would hand an account to whoever typed it
+ * first. Whoever can read mail at that address can reset its password.
  */
 import type { Env } from './index'
 import type { Viewer } from './html'
@@ -158,6 +158,50 @@ export async function noteFailure(env: Env, key: string): Promise<void> {
 
 export const clearFailures = (env: Env, key: string): Promise<unknown> =>
   env.DB.prepare('DELETE FROM login_attempts WHERE key = ?').bind(key).run()
+
+/* ------------------------------------------------------- password reset ---*/
+
+export const RESET_MINUTES = 60
+
+/** A new link to choose a password with. Any earlier one for the account stops working. */
+export async function issueReset(env: Env, userId: string): Promise<string> {
+  const token = randomToken()
+  const now = Date.now()
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM password_resets WHERE user_id = ? OR expires_at < ?').bind(userId, now),
+    env.DB.prepare('INSERT INTO password_resets (token_hash, user_id, expires_at) VALUES (?, ?, ?)').bind(
+      await sha256(token),
+      userId,
+      now + RESET_MINUTES * 60_000
+    )
+  ])
+  return token
+}
+
+/** The account a reset link is for, while it still works. */
+export async function resetFor(env: Env, token: string): Promise<{ id: string; email: string } | null> {
+  if (!token || token.length > 100) return null
+  return env.DB.prepare(
+    `SELECT users.id, users.email FROM password_resets
+     JOIN users ON users.id = password_resets.user_id
+     WHERE password_resets.token_hash = ? AND password_resets.expires_at > ? AND users.email IS NOT NULL`
+  )
+    .bind(await sha256(token), Date.now())
+    .first<{ id: string; email: string }>()
+}
+
+/**
+ * Sets the new password and spends the link. Every session on the site is
+ * ended too: whoever knew the old password is signed out wherever they are.
+ */
+export async function finishReset(env: Env, user: { id: string; email: string }, hash: string): Promise<void> {
+  await env.DB.batch([
+    env.DB.prepare('UPDATE users SET password = ? WHERE id = ?').bind(hash, user.id),
+    env.DB.prepare('DELETE FROM password_resets WHERE user_id = ?').bind(user.id),
+    env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(user.id),
+    env.DB.prepare('DELETE FROM login_attempts WHERE key = ?').bind(`email:${user.email}`)
+  ])
+}
 
 /* ---------------------------------------------------------------- OAuth ---*/
 

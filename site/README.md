@@ -110,12 +110,19 @@ Locally only email-and-password sign-in works unless you put provider credential
    Leave `PAYPAL_ENV = "sandbox"` in `wrangler.toml` until a sandbox purchase and payout have
    worked end to end, then set it to `"live"`.
 
-5. **The installer** - upload it so `/download` has something to give:
+5. **Email** - for "Forgot your password?". In the Cloudflare dashboard open Compute - Email
+   Service - Email Sending and onboard the site's domain; it adds the SPF, DKIM and DMARC records
+   itself. `wrangler.toml` already binds it as `EMAIL`. Sending to any address needs the Workers
+   Paid plan. Mail comes from `no-reply@` the site's domain unless the `MAIL_FROM` var is set.
+   Until the domain is onboarded, sending fails and the error is logged; nobody is told whether an
+   address has an account either way.
+
+6. **The installer** - upload it so `/download` has something to give:
    `npx wrangler r2 object put hydracast-packs/releases/Hydracast-Setup.exe --file <installer>`,
    or set `DOWNLOAD_URL` to wherever it is hosted. The portable build goes to
    `releases/Hydracast-Portable.exe` and is served at `/download/portable` (always from the bucket).
 
-6. **The app** - set `DEFAULT_SITE_URL` in `src/shared/site.ts` to the site's address before
+7. **The app** - set `DEFAULT_SITE_URL` in `src/shared/site.ts` to the site's address before
    building a release.
 
 7. `npm run deploy`.

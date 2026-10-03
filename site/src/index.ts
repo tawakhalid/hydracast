@@ -21,16 +21,22 @@ import {
   enabledProviders,
   endSession,
   finishOAuth,
+  finishReset,
   hashPassword,
+  issueReset,
   normaliseEmail,
   noteFailure,
   oauthNext,
   PROVIDERS,
+  resetFor,
+  RESET_MINUTES,
   sameOrigin,
   startSession,
   throttled,
   validEmail
 } from './auth'
+import type { Mailer } from './mail'
+import { mailReady, sendMail } from './mail'
 import { appApi, approveLink, devicesOf, findLink, LICENCE_DAYS, MAX_DEVICES, owns } from './app'
 import { captureOrder, createOrder, currencyOf, money, parsePrice, salesOpen, sendPayout, splitSale } from './shop'
 import type { Safe, Viewer } from './html'
@@ -60,6 +66,10 @@ export interface Env {
   LICENSE_PRIVATE_KEY?: string
   /** Where the installer is, if it is not kept in this site's own storage. */
   DOWNLOAD_URL?: string
+  /** Cloudflare Email Service. Without it there is no password reset. */
+  EMAIL?: Mailer
+  /** The address mail comes from; no-reply at the site's domain when unset. */
+  MAIL_FROM?: string
 }
 
 const CATEGORIES: Record<string, string> = {
@@ -408,6 +418,7 @@ function signInPage(env: Env, viewer: Viewer | null, error = '', next = '/'): Re
         <label>Email <input name="email" type="email" required autocomplete="email" /></label>
         <label>Password <input name="password" type="password" required autocomplete="current-password" /></label>
         <button class="primary">Sign in</button>
+        ${mailReady(env) ? html`<a class="hint" href="/forgot"><u>Forgot your password?</u></a>` : ''}
       </form>
       <form class="stack box" method="post" action="/signup">
         <h2 style="margin:0">New here? Make an account</h2>
@@ -419,10 +430,12 @@ function signInPage(env: Env, viewer: Viewer | null, error = '', next = '/'): Re
           <input name="password" type="password" required minlength="10" autocomplete="new-password" />
         </label>
         <button class="primary">Create account</button>
-        <span class="hint">
-          There is no password reset by email yet - attach a Twitch, Google or Kick sign-in on your
-          account page so you always have a way back in.
-        </span>
+        ${mailReady(env)
+          ? ''
+          : html`<span class="hint">
+              There is no password reset by email yet - attach a Twitch, Google or Kick sign-in on your
+              account page so you always have a way back in.
+            </span>`}
       </form>
     </div>
   `
@@ -677,6 +690,120 @@ async function signIn(request: Request, env: Env): Promise<Response> {
   }
   await clearFailures(env, key)
   return redirect(next, [['set-cookie', await startSession(request, env, user.id)]])
+}
+
+/* ------------------------------------------------------ forgot password ---*/
+
+function forgotPage(env: Env, viewer: Viewer | null, notice?: { text: string; bad?: boolean }, status = 200): Response {
+  const body = mailReady(env)
+    ? html`
+        <h1>Forgot your password?</h1>
+        <p class="sub">
+          Type the email address you sign in with. We will send a link to choose a new password; it
+          works once, for an hour.
+        </p>
+        <form class="stack" method="post" action="/forgot">
+          <label>Email <input name="email" type="email" required autocomplete="email" /></label>
+          <button class="primary">Send the link</button>
+          <span class="hint">
+            Signed in with Twitch, Google or Kick? There is no password to reset -
+            <a href="/signin"><u>sign in with it</u></a> again.
+          </span>
+        </form>
+      `
+    : html`
+        <h1>Forgot your password?</h1>
+        <div class="empty">
+          Password reset by email is not set up on this site yet. If you attached a Twitch, Google or
+          Kick sign-in to your account, <a href="/signin"><u>sign in with that</u></a>.
+        </div>
+      `
+  return respond(page('Forgot your password', viewer, body, notice), status)
+}
+
+/**
+ * Sends a reset link when the address has an account. The answer is the same
+ * either way, and the mail goes out after it, so neither the page nor how long
+ * it took says whether someone has an account here.
+ */
+async function forgot(request: Request, env: Env, viewer: Viewer | null, ctx: ExecutionContext): Promise<Response> {
+  if (!mailReady(env)) return forgotPage(env, viewer)
+  const email = normaliseEmail(String((await request.formData()).get('email') ?? ''))
+  if (!validEmail(email)) return forgotPage(env, viewer, { text: 'That does not look like an email address.', bad: true }, 400)
+  // Each request counts, per address and per connection, so the form cannot be
+  // used to flood someone's inbox or to sweep through addresses.
+  const keys = [`reset:${email}`, `reset-ip:${request.headers.get('cf-connecting-ip') ?? ''}`]
+  for (const key of keys) {
+    const locked = await throttled(env, key)
+    if (locked) return forgotPage(env, viewer, { text: locked, bad: true }, 429)
+  }
+  await Promise.all(keys.map((key) => noteFailure(env, key)))
+
+  const user = await env.DB.prepare('SELECT id, name FROM users WHERE email = ? AND password IS NOT NULL')
+    .bind(email)
+    .first<{ id: string; name: string }>()
+  if (user) {
+    const token = await issueReset(env, user.id)
+    const link = `${new URL(request.url).origin}/reset?token=${token}`
+    const text = [
+      `Someone - hopefully you - asked to reset the password of your Hydracast account, ${user.name}.`,
+      '',
+      `Choose a new one here. The link works once, for the next ${RESET_MINUTES} minutes:`,
+      link,
+      '',
+      'If that was not you, ignore this email. Your password stays as it is.'
+    ].join('\n')
+    const body = html`<p>Someone - hopefully you - asked to reset the password of your Hydracast account, <b>${user.name}</b>.</p>
+      <p><a href="${link}">Choose a new password</a></p>
+      <p>The link works once, for the next ${RESET_MINUTES} minutes. If that was not you, ignore this email.
+      Your password stays as it is.</p>`
+    ctx.waitUntil(
+      sendMail(request, env, email, 'Choose a new Hydracast password', text, body.value).catch((e) =>
+        console.error('reset mail not sent:', (e as { code?: string }).code ?? '', String(e))
+      )
+    )
+  }
+  return forgotPage(env, viewer, {
+    text: `If there is an account for ${email}, a link to choose a new password is on its way. Check your spam folder if it does not arrive in a few minutes.`
+  })
+}
+
+function resetPage(viewer: Viewer | null, token: string, valid: boolean, error = ''): Response {
+  const body = valid
+    ? html`
+        <h1>Choose a new password</h1>
+        <p class="sub">Once it is saved you are signed in here, and signed out everywhere else on the site.</p>
+        <form class="stack" method="post" action="/reset">
+          <input type="hidden" name="token" value="${token}" />
+          <label
+            >New password <span class="hint">At least 10 characters.</span>
+            <input name="password" type="password" required minlength="10" maxlength="200" autocomplete="new-password" />
+          </label>
+          <button class="primary">Save the password</button>
+        </form>
+      `
+    : html`
+        <h1>That link no longer works</h1>
+        <div class="empty">
+          A reset link works once, for an hour, and only the newest one sent does.
+          <a href="/forgot"><u>Ask for a new one</u></a>.
+        </div>
+      `
+  const notice = error ? { text: error, bad: true } : undefined
+  return respond(page('Choose a new password', viewer, body, notice), valid && !error ? 200 : 400)
+}
+
+async function reset(request: Request, env: Env): Promise<Response> {
+  const form = await request.formData()
+  const token = String(form.get('token') ?? '')
+  const password = String(form.get('password') ?? '')
+  const user = await resetFor(env, token)
+  if (!user) return resetPage(null, '', false)
+  if (password.length < 10 || password.length > 200) {
+    return resetPage(null, token, true, 'Choose a password of at least 10 characters.')
+  }
+  await finishReset(env, user, await hashPassword(password))
+  return redirect('/account?reset=1', [['set-cookie', await startSession(request, env, user.id)]])
 }
 
 async function oauthCallback(request: Request, env: Env, viewer: Viewer | null, name: ProviderName): Promise<Response> {
@@ -1471,7 +1598,15 @@ export default {
         return viewer ? redirect('/account') : signInPage(env, null, '', safeNext(url.searchParams.get('next')))
       }
       if (path === '/upload') return viewer ? uploadPage(env, viewer) : signInFirst()
-      if (path === '/account') return viewer ? accountPage(env, viewer) : signInFirst()
+      if (path === '/account') {
+        if (!viewer) return signInFirst()
+        return accountPage(env, viewer, url.searchParams.has('reset') ? 'Your new password is saved. Every other sign-in on the site was ended.' : '')
+      }
+      if (path === '/forgot') return forgotPage(env, viewer)
+      if (path === '/reset') {
+        const token = url.searchParams.get('token') ?? ''
+        return resetPage(viewer, token, !!(await resetFor(env, token)))
+      }
       if (path === '/admin') return !viewer ? signInFirst() : viewer.admin ? adminPage(env, viewer) : forbidden(viewer)
 
       const auth = /^\/auth\/(twitch|google|kick)(\/callback)?$/.exec(path)
@@ -1503,6 +1638,8 @@ export default {
       if (!sameOrigin(request)) return new Response('This form was not sent from the site.', { status: 403 })
       if (path === '/signin') return signIn(request, env)
       if (path === '/signup') return signUp(request, env)
+      if (path === '/forgot') return forgot(request, env, viewer, ctx)
+      if (path === '/reset') return reset(request, env)
       if (path === '/signout') return redirect('/', [['set-cookie', await endSession(request, env)]])
       if (!viewer) return signInFirst()
 
