@@ -152,7 +152,7 @@ void (async () => {
 
   // ---- the account: sign-in ---------------------------------------------------
   const seal = { seal: (t: string) => Buffer.from(`sealed:${t}`), unseal: (b: Buffer) => b.toString().replace(/^sealed:/, '') }
-  const site = { confirmed: false, saves: [] as string[], fail: 0, auth: [] as string[], token: 'tok-1', dead: false }
+  const site = { confirmed: false, saves: [] as string[], kinds: [] as string[], fail: 0, auth: [] as string[], token: 'tok-1', dead: false }
   const fetcher = async (url: string, init: RequestInit = {}): Promise<Response> => {
     const target = new URL(url).pathname
     const auth = (init.headers as Record<string, string> | undefined)?.authorization ?? ''
@@ -167,8 +167,11 @@ void (async () => {
         return json({ error: 'busy' }, 503)
       }
       site.saves.push(String(init.body))
+      site.kinds.push((init.headers as Record<string, string>)['x-hydracast-backup'])
       return json({ saved: 1 })
     }
+    if (target === '/api/app/studio/versions') return json({ versions: [{ id: '1759485779045', saved: 1, kind: 'manual', scenes: 2 }] })
+    if (target === '/api/app/studio/versions/1759485779045') return json({ scenes: ['old'] })
     if (target === '/api/app/studio') return new Response('{"scenes":[]}', { headers: { 'x-hydracast-device': 'pc-9' } })
     return json({}, 404)
   }
@@ -197,6 +200,20 @@ void (async () => {
   check('a restart is still signed in, on the same device', reopened.signedIn && reopened.deviceId === account.deviceId)
 
   // ---- the account: backing scenes up ----------------------------------------
+  check('a PC does not send its changes until told to', !account.state().autoBackup)
+  account.queueStudio({ scenes: ['x'] })
+  await sleep(80)
+  check('so changes stay on this PC', site.saves.length === 0)
+  account.backUpNow({ scenes: ['by hand'] })
+  await sleep(40)
+  check('a backup asked for goes at once, marked as asked for', site.saves[0] === '{"scenes":["by hand"]}' && site.kinds[0] === 'manual')
+  account.setAutoBackup(true, { scenes: ['on'] })
+  await sleep(80)
+  check('turning automatic backup on sends the scenes as they are', site.saves[1] === '{"scenes":["on"]}' && site.kinds[1] === 'auto')
+  check('and is remembered across a restart', new Account(dir, seal, 'https://site', fetcher, timing).state().autoBackup)
+  site.saves.length = 0
+  site.kinds.length = 0
+
   account.queueStudio({ scenes: ['a'] })
   account.queueStudio({ scenes: ['b'] })
   account.queueStudio({ scenes: ['c'] })
@@ -213,9 +230,19 @@ void (async () => {
   check('it keeps trying until it gets through, with the newest scenes', site.saves[site.saves.length - 1] === '{"scenes":["e"]}' && !site.saves.includes('{"scenes":["d"]}'), site.saves.join(' | '))
   check('then says saved again', account.state().sync === 'saved' && account.state().error === '')
   check('scenes from the account can be fetched back', (await account.pullStudio())?.device === 'pc-9')
+  const kept = await account.studioVersions()
+  check('earlier versions can be listed', kept.length === 1 && kept[0].kind === 'manual')
+  check('and one fetched whole', JSON.stringify(await account.studioVersion(kept[0].id)) === '{"scenes":["old"]}')
+  check('a made-up version id is not even asked for', await account.studioVersion('../x').then(() => false, () => true))
+
+  account.setAutoBackup(false, null)
+  const before = site.saves.length
+  account.queueStudio({ scenes: ['after off'] })
+  await sleep(80)
+  check('turning it off stops changes going', site.saves.length === before)
 
   site.dead = true
-  account.queueStudio({ scenes: ['f'] })
+  account.backUpNow({ scenes: ['f'] })
   await sleep(120)
   check('a token the site no longer accepts signs the app out', !account.signedIn && account.state().sync === 'off' && !fs.existsSync(path.join(dir, 'account.bin')))
   account.dispose()

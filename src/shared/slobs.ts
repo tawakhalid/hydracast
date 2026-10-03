@@ -347,7 +347,10 @@ function convertTransition(root: Json, files: string[]): SceneTransition | null 
     files.push(path)
     // A cut point given as a frame number cannot be turned into a time without the video.
     const cutMs = num(settings.tp_type) === 0 ? clamp(Math.round(num(settings.transition_point, 500)), 0, 60000) : 500
-    return { ...DEFAULT_TRANSITION, kind, path, cutMs, durationMs }
+    // OBS's monitoring: 0 off, 1 monitor only, 2 monitor and output.
+    const monitoring = num(settings.audio_monitoring)
+    const monitor = monitoring === 1 ? 'monitor' : monitoring === 2 ? 'both' : 'off'
+    return { ...DEFAULT_TRANSITION, kind, path, cutMs, durationMs, monitor }
   }
   return { ...DEFAULT_TRANSITION, kind, durationMs }
 }

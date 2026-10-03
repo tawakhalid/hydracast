@@ -11,8 +11,11 @@
  * Kept out of `npm test` for the same reason as test:stacking - it needs a
  * real window and a loopback RTMP publish, neither of which a CI runner has.
  */
-import { app, BrowserWindow, ipcMain } from 'electron'
+import { app, BrowserWindow, ipcMain, protocol } from 'electron'
+import { execFileSync } from 'child_process'
+import os from 'os'
 import path from 'path'
+import { MEDIA_SCHEME, mediaUrl, serveMedia } from '../src/main/media'
 import { IngestServer } from '../src/main/ingest'
 import { resolveFfmpeg } from '../src/main/relay'
 import { buildFeedArgs, resolveFeedEncoder, StudioFeed } from '../src/main/studio'
@@ -41,8 +44,17 @@ app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion')
 app.commandLine.appendSwitch('disable-renderer-backgrounding')
 app.commandLine.appendSwitch('disable-background-timer-throttling')
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
+// The same scheme the app plays local media from, so a stinger is played the way it is there.
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: MEDIA_SCHEME,
+    privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true }
+  }
+])
 
 void app.whenReady().then(async () => {
+  protocol.handle(MEDIA_SCHEME, serveMedia)
+  ipcMain.handle('studio:media-url', (_e, file: string) => mediaUrl(file))
   const args = buildFeedArgs(studio, 'libx264', 'rtmp://127.0.0.1/live/k').join(' ')
   check('the feed reads the recording from stdin', args.includes('-i pipe:0'))
   check('the feed encodes at the studio bitrate', args.includes(`-b:v ${studio.videoBitrate}k`))
@@ -214,6 +226,47 @@ void app.whenReady().then(async () => {
     'an event with a look of its own uses it, without the wait',
     probe.own.magenta && !probe.own.cyan
   )
+
+  // ---- a stinger's sound, in the mix that goes to the stream ----
+  // Two seconds of red with a 440 Hz tone, transparent the way stingers are.
+  const stingerFile = path.join(os.tmpdir(), `hydracast-stinger-${process.pid}.webm`)
+  execFileSync(resolveFfmpeg(settings), [
+    '-y', '-loglevel', 'error',
+    '-f', 'lavfi', '-i', 'color=c=red@0.6:s=640x360:d=2,format=yuva420p',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2:sample_rate=48000',
+    '-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p', '-auto-alt-ref', '0',
+    '-c:a', 'libopus', '-ac', '2', '-shortest', stingerFile
+  ])
+  interface StingerProbe {
+    before: number
+    during: number
+    meter: number
+    after: number
+  }
+  const stinger = (extra: Record<string, unknown>): Promise<StingerProbe> => {
+    const done = new Promise<StingerProbe>((resolve) => ipcMain.once('stinger-done', (_e, p) => resolve(p)))
+    win.webContents.send('stinger-probe', stingerFile, extra)
+    return done
+  }
+  // Someone's own stinger, to see what it does here. Reported, not judged.
+  if (process.env.HYDRACAST_STINGER) {
+    const theirs = await new Promise<StingerProbe>((resolve) => {
+      ipcMain.once('stinger-done', (_e, p) => resolve(p))
+      win.webContents.send('stinger-probe', process.env.HYDRACAST_STINGER, {})
+    })
+    console.log(`      [stinger] ${process.env.HYDRACAST_STINGER}: mix peak ${theirs.during.toFixed(3)} while it played`)
+  }
+  const plain = await stinger({})
+  check('the mix is quiet before the stinger', plain.before < 0.01, `peak ${plain.before.toFixed(3)}`)
+  // The test tone peaks at 0.125.
+  check('a stinger\'s sound is in the stream\'s mix', plain.during > 0.05, `peak ${plain.during.toFixed(3)}`)
+  check('and gone once it has played', plain.after < 0.01, `peak ${plain.after.toFixed(3)}`)
+  check('the stinger shows on the mixer\'s meter', plain.meter > 0.03, `peak ${plain.meter.toFixed(3)}`)
+  const quiet = await stinger({ volume: 0.25 })
+  check('a stinger\'s volume turns it down', quiet.during > 0.01 && quiet.during < plain.during * 0.5, `peak ${quiet.during.toFixed(3)}`)
+  const heard = await stinger({ monitor: 'monitor' })
+  check('a stinger set to monitor only stays out of the stream', heard.during < 0.01 && heard.meter > 0.03, `mix ${heard.during.toFixed(3)}, meter ${heard.meter.toFixed(3)}`)
+  require('fs').rmSync(stingerFile, { force: true })
 
   // The helper itself. What it finds depends on the machine, so this reports
   // rather than judges - except that a device it lists must open.

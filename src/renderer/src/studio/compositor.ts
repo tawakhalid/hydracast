@@ -159,7 +159,10 @@ class Strip {
     this.compressor.ratio.value = fx.compressorRatio ?? 4
     this.delay.delayTime.value = Math.min(MAX_DELAY_MS, Math.max(0, fx.delayMs)) / 1000
     // A short ramp: a fader dragged through a loud passage otherwise crackles.
-    this.fader.gain.setTargetAtTime(fx.muted || !audible ? 0 : fx.volume, now, 0.015)
+    // A strip being set up starts at its level, or its first moments play at full volume.
+    const level = fx.muted || !audible ? 0 : fx.volume
+    if (this.wired) this.fader.gain.setTargetAtTime(level, now, 0.015)
+    else this.fader.gain.setValueAtTime(level, now)
     this.pan.pan.value = Math.min(1, Math.max(-1, fx.balance))
 
     const gate = !!fx.gate && !!this.gate
@@ -201,6 +204,8 @@ interface Transition {
   /** Null while a stinger's video is still opening. */
   startedAt: number | null
   video: HTMLVideoElement | null
+  /** A stinger's sound on its way into the mix. */
+  strip: Strip | null
   cleanup: () => void
 }
 
@@ -1691,13 +1696,17 @@ export class Compositor {
       createdAt: now,
       startedAt: settings.kind === 'stinger' ? null : now,
       video: null,
+      strip: null,
       cleanup: () => undefined
     }
     this.transition = transition
     if (settings.kind === 'stinger') void this.playStinger(transition)
   }
 
-  /** Plays the stinger's video over the change, its sound into the mix. */
+  /**
+   * Plays the stinger's video over the change. Its sound goes into the mix,
+   * to the streamer's speakers, or both - as its settings say.
+   */
   private async playStinger(transition: Transition): Promise<void> {
     const current = (): boolean => this.transition === transition
     try {
@@ -1713,11 +1722,16 @@ export class Compositor {
       const node = audio.createMediaElementSource(video)
       const strip = new Strip(audio, mix, false)
       node.connect(strip.input)
-      strip.apply({ volume: 1, muted: false, mono: false, balance: 0, delayMs: 0, monitor: 'off' }, true)
+      // A transition saved before stingers had a volume plays at full volume, to the stream.
+      const volume = Number.isFinite(transition.settings.volume) ? transition.settings.volume : 1
+      const monitor = transition.settings.monitor ?? 'off'
+      strip.apply({ volume, muted: false, mono: false, balance: 0, delayMs: 0, monitor }, true)
+      transition.strip = strip
       let cleaned = false
       transition.cleanup = () => {
         if (cleaned) return
         cleaned = true
+        transition.strip = null
         node.disconnect()
         strip.dispose()
         video.pause()
@@ -2123,9 +2137,12 @@ export class Compositor {
     return channel ? { status: channel.status, detail: channel.detail } : { status: 'loading' }
   }
 
-  /** Peak level of a mixer channel, or of a media source, after its fader. 0-1. */
+  /**
+   * Peak level of a mixer channel, or of a media source, after its fader. 0-1.
+   * `transition` is a stinger's sound while one plays.
+   */
   level(id: string): number {
-    let analyser = this.channels.get(id)?.strip?.analyser
+    let analyser = id === 'transition' ? this.transition?.strip?.analyser : this.channels.get(id)?.strip?.analyser
     if (!analyser) {
       for (const resource of this.resources.values()) {
         if (resource.sourceId === id && resource.strip) analyser = resource.strip.analyser

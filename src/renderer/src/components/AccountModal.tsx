@@ -1,15 +1,28 @@
 import { useEffect, useState } from 'react'
 import { motion } from 'framer-motion'
 import type { Pack } from '@shared/pack'
-import type { AccountState, LibraryPack } from '@shared/site'
+import type { AccountState, LibraryPack, StudioVersion } from '@shared/site'
+import type { Scene } from '@shared/studio'
 import { CloseIcon, ImportIcon, RefreshIcon } from '../icons'
+import Check from './Check'
 
 interface Props {
   account: AccountState
   onClose: () => void
   /** A library pack has been fetched: its scenes, and where its files are kept. */
   onInstall: (pack: Pack, paths: Record<string, string>) => void
+  /** An earlier backup has been fetched, to be added as a scene collection of its own. */
+  onRestore: (scenes: Scene[], activeSceneId: string, name: string) => void
   onToast: (text: string, kind?: 'ok' | 'err') => void
+}
+
+const when = (ms: number): string =>
+  new Date(ms).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
+
+const KIND_LABEL: Record<StudioVersion['kind'], string> = {
+  auto: 'automatic',
+  manual: 'backed up by hand',
+  earlier: 'first backup'
 }
 
 const megabytes = (bytes: number): string =>
@@ -27,12 +40,41 @@ function ago(ms: number): string {
  * The Hydracast account: signing in, how the backup of scenes is doing, and
  * the packs the account owns.
  */
-export default function AccountModal({ account, onClose, onInstall, onToast }: Props) {
+export default function AccountModal({ account, onClose, onInstall, onRestore, onToast }: Props) {
   const [packs, setPacks] = useState<LibraryPack[] | null>(null)
   const [loadError, setLoadError] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
   const [starting, setStarting] = useState(false)
+  const [versions, setVersions] = useState<StudioVersion[] | null>(null)
+  const [versionsError, setVersionsError] = useState('')
   const signedIn = !!account.user
+
+  const loadVersions = (): void => {
+    void window.hydracast.getBackups().then((result) => {
+      setVersions(result.versions)
+      setVersionsError(result.error)
+    })
+  }
+
+  // Listed again whenever a backup lands, so one just made shows up.
+  useEffect(() => {
+    if (signedIn) loadVersions()
+    else setVersions(null)
+  }, [signedIn, account.syncedAt])
+
+  const restore = async (version: StudioVersion): Promise<void> => {
+    setBusy(version.id)
+    try {
+      const result = await window.hydracast.getBackup(version.id)
+      if (result.error || !result.scenes.length) {
+        onToast(result.error || 'That backup has no scenes in it', 'err')
+        return
+      }
+      onRestore(result.scenes, result.activeSceneId, `${result.name} (backup ${when(version.saved)})`)
+    } finally {
+      setBusy(null)
+    }
+  }
 
   const loadLibrary = (): void => {
     setPacks(null)
@@ -72,7 +114,9 @@ export default function AccountModal({ account, onClose, onInstall, onToast }: P
     account.sync === 'saved'
       ? account.syncedAt
         ? `Scenes backed up to your account ${ago(account.syncedAt)}.`
-        : 'Scenes are backed up to your account as you change them.'
+        : account.autoBackup
+          ? 'Scenes are backed up to your account as you change them.'
+          : 'Scenes stay on this PC until you back them up.'
       : account.sync === 'saving'
         ? 'Backing up your scenes...'
         : account.sync === 'retrying'
@@ -138,6 +182,60 @@ export default function AccountModal({ account, onClose, onInstall, onToast }: P
           {signedIn && (
             <>
               <div className={`account-sync ${account.sync}`}>{backup}</div>
+              <div className="account-backup">
+                <Check
+                  checked={account.autoBackup}
+                  onChange={(on) => window.hydracast.setAutoBackup(on)}
+                  title="Back up automatically"
+                  description="Send every change to your account. Off, your scenes go only when you press Back up now."
+                />
+                <button className="btn sm" disabled={account.sync === 'saving'} onClick={() => window.hydracast.backUpNow()}>
+                  Back up now
+                </button>
+              </div>
+
+              <div className="section-label" style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 16 }}>
+                Backups
+                <button className="btn icon sm ghost" title="Refresh" onClick={loadVersions} style={{ marginLeft: 'auto' }}>
+                  <RefreshIcon size={13} />
+                </button>
+              </div>
+              {versions === null ? (
+                <div className="hint">Loading your backups...</div>
+              ) : versionsError ? (
+                <div className="hint">{versionsError}</div>
+              ) : versions.length === 0 ? (
+                <div className="hint">No backups yet.</div>
+              ) : (
+                <div className="file-list" style={{ maxHeight: 220 }}>
+                  {versions.map((version) => (
+                    <div key={version.id} className="file-row account-pack">
+                      <span>
+                        <b>{when(version.saved)}</b>
+                        <span className="hint">
+                          {' '}
+                          {version.scenes} scene{version.scenes === 1 ? '' : 's'}
+                          {version.deviceName ? ` - ${version.deviceName}` : ''} - {KIND_LABEL[version.kind]}
+                        </span>
+                      </span>
+                      <button
+                        className="btn sm"
+                        disabled={busy !== null}
+                        title="Adds these scenes as a scene collection of their own. Your current scenes are not touched."
+                        onClick={() => void restore(version)}
+                      >
+                        <ImportIcon size={13} />
+                        {busy === version.id ? 'Restoring...' : 'Restore'}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="hint" style={{ marginTop: 8 }}>
+                Your last 10 backups are kept. Automatic backups made within the same hour count as one.
+                Restoring adds a backup as a separate scene collection and never replaces your scenes.
+              </div>
+
               <div className="section-label" style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 16 }}>
                 Library
                 <button className="btn icon sm ghost" title="Refresh" onClick={loadLibrary} style={{ marginLeft: 'auto' }}>

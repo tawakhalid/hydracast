@@ -28,7 +28,7 @@ const { ipcRenderer } = require('electron')
     return canvas.toDataURL('image/png')
   },
   readText: async () => null,
-  mediaUrl: async () => '',
+  mediaUrl: (file: string) => ipcRenderer.invoke('studio:media-url', file),
   findGameWindow: async () => null,
   openBrowserSource: async () => true,
   closeBrowserSource: () => undefined,
@@ -422,6 +422,45 @@ void (async () => {
       released: tone.deviceId === null
     })
   })
+  // A stinger with a tone in it, against the mix that is sent to the stream.
+  ipcRenderer.on('stinger-probe', async (_e: unknown, file: string, extra: Record<string, unknown>) => {
+    const scenes = [
+      { id: 'one', name: 'One', sources: [block('o', '#ff0000')] },
+      { id: 'two', name: 'Two', sources: [block('t', '#0000ff')] }
+    ]
+    const cut = { kind: 'cut' as const, durationMs: 300, path: '', cutMs: 0 }
+    const base: StudioConfig = { ...studio, audio: { channels: [] }, draft: null, scenes, activeSceneId: 'one', transition: cut }
+    compositor.apply(base)
+    await wait(300)
+    const { audio, mix } = (compositor as unknown as {
+      ensureAudio(): { audio: AudioContext; mix: MediaStreamAudioDestinationNode }
+    }).ensureAudio()
+    const analyser = audio.createAnalyser()
+    analyser.fftSize = 2048
+    audio.createMediaStreamSource(mix.stream).connect(analyser)
+    const buffer = new Float32Array(2048)
+    /** The loudest the stream's mix gets over `ms`. */
+    const loudest = async (ms: number): Promise<number> => {
+      let peak = 0
+      for (const end = performance.now() + ms; performance.now() < end; ) {
+        analyser.getFloatTimeDomainData(buffer)
+        for (const v of buffer) peak = Math.max(peak, Math.abs(v))
+        await wait(20)
+      }
+      return peak
+    }
+    const before = await loudest(400)
+    const transition = { kind: 'stinger' as const, durationMs: 300, path: file, cutMs: 400, ...extra }
+    compositor.apply({ ...base, activeSceneId: 'two', transition })
+    const during = await loudest(1200)
+    const meter = compositor.level('transition')
+    await wait(1600)
+    const after = await loudest(400)
+    compositor.apply({ ...base, activeSceneId: 'one' })
+    await wait(200)
+    ipcRenderer.send('stinger-done', { before, during, meter, after })
+  })
+
   ipcRenderer.send('page-ready', {
     canvas: `${compositor.canvas.width}x${compositor.canvas.height}`
   })

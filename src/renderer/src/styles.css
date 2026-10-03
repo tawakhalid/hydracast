@@ -3199,6 +3199,18 @@ select.input option {
   background: color-mix(in srgb, var(--warn) 9%, transparent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 32%, transparent);
 }
+.account-backup {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 10px;
+}
+.account-backup .check {
+  flex: 1;
+}
+.account-backup .btn {
+  flex-shrink: 0;
+}
 .file-row.account-pack {
   min-height: 40px;
   padding: 4px 6px 4px 12px;

@@ -1287,7 +1287,8 @@ const NO_STORAGE = {
   put: async () => {
     throw new Error('File storage is not available yet')
   },
-  delete: async () => undefined
+  delete: async () => undefined,
+  list: async () => ({ objects: [], truncated: false, delimitedPrefixes: [] })
 } as unknown as R2Bucket
 
 export default {

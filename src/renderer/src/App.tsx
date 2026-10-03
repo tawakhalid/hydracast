@@ -30,8 +30,10 @@ import type { Scene, SceneSource, StudioConfig } from '@shared/studio'
 import type { GameSuggestion } from '@shared/gamematch'
 import {
   activeScene,
+  addCollectionWith,
   addSource,
   commitEdit,
+  copyScenes,
   editedStudio,
   containRect,
   hugsContent,
@@ -1595,6 +1597,13 @@ export default function App() {
                 true
               )
               toast(`${pack.name} added - ${pack.scenes.length} scene${pack.scenes.length === 1 ? '' : 's'}`)
+            }}
+            onRestore={(scenes, activeSceneId, name) => {
+              const copied = copyScenes(scenes, activeSceneId, () => crypto.randomUUID())
+              const next = addCollectionWith(config.studio, crypto.randomUUID(), name, copied.scenes, copied.activeSceneId)
+              updateStudio(next, true)
+              setSelection([])
+              toast(`Restored as the scene collection "${next.collection.name}"`)
             }}
           />
         )}

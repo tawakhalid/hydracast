@@ -119,7 +119,7 @@ const collection = {
     ]
   },
   transitions: {
-    transitions: [{ id: 't1', type: 'obs_stinger_transition', duration: 300, settings: { path: 'C:\\sl\\Media\\stinger.webm', tp_type: 0, transition_point: 900 } }],
+    transitions: [{ id: 't1', type: 'obs_stinger_transition', duration: 300, settings: { path: 'C:\\sl\\Media\\stinger.webm', tp_type: 0, transition_point: 900, audio_monitoring: 2 } }],
     defaultTransitionId: 't1'
   }
 }
@@ -191,6 +191,7 @@ check('with their mute, mono, sync offset and monitoring', mic.muted && mic.mono
 check('and their gain and gate', mic.boostDb === 14 && mic.gate && mic.gateThreshold === -30)
 
 check('a stinger comes with its video and cut point', out.transition?.kind === 'stinger' && out.transition.cutMs === 900 && out.transition.path === 'C:\\sl\\Media\\stinger.webm')
+check('and is heard as well as streamed when Streamlabs had it monitored', out.transition?.monitor === 'both' && out.transition.volume === 1)
 check('every file used is listed once', out.files.join('|') === 'C:\\sl\\Media\\overlay.webm|C:\\sl\\Media\\stinger.webm', out.files.join('|'))
 
 const moved = remapSlobsFiles(out, { 'C:\\sl\\Media\\overlay.webm': 'D:\\h\\1-overlay.webm', 'C:\\sl\\Media\\stinger.webm': 'D:\\h\\2-stinger.webm' })

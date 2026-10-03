@@ -331,7 +331,8 @@ async function bootServices(): Promise<void> {
     void (async () => {
       await renewLicences()
       // A PC that has nothing of its own yet takes the account's scenes;
-      // otherwise this PC's scenes are what the account is given.
+      // otherwise this PC's scenes are what the account is given - if this
+      // PC sends its changes at all.
       const local = getConfig().studio
       const untouched = local.scenes.length === 1 && local.scenes[0].sources.length === 0 && !local.draft
       const cloud = untouched ? await account.pullStudio().catch(() => null) : null
@@ -1087,6 +1088,24 @@ function registerIpc(): void {
   })
   ipcMain.on('account:cancel', () => account.cancelSignIn())
   ipcMain.handle('account:sign-out', () => account.signOut())
+  ipcMain.on('account:auto-backup', (_e, on: boolean) => account.setAutoBackup(on === true, getConfig().studio))
+  ipcMain.on('account:back-up-now', () => account.backUpNow(getConfig().studio))
+  ipcMain.handle('account:versions', async () => {
+    try {
+      return { versions: await account.studioVersions(), error: '' }
+    } catch (err) {
+      return { versions: [], error: (err as Error).message }
+    }
+  })
+  /** An earlier version's scenes, checked over the way a saved studio is. */
+  ipcMain.handle('account:version', async (_e, id: string) => {
+    try {
+      const studio = ensureStudio((await account.studioVersion(String(id))) as Partial<StudioConfig>, true)
+      return { scenes: studio.scenes, activeSceneId: studio.activeSceneId, name: studio.collection.name, error: '' }
+    } catch (err) {
+      return { scenes: [], activeSceneId: '', name: '', error: (err as Error).message }
+    }
+  })
   ipcMain.handle('account:library', async () => {
     try {
       return { packs: await account.library(), error: '' }

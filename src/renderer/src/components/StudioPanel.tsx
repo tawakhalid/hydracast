@@ -872,6 +872,32 @@ export default function StudioPanel({
                   onChange={(e) => setTransition({ cutMs: Math.max(0, Number(e.target.value) || 0) })}
                 />
               </label>
+              <label title="How loud the stinger's own sound is">
+                <span>Volume, %</span>
+                <input
+                  className="input sm mono"
+                  type="number"
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={Math.round(transition.volume * 100)}
+                  onChange={(e) => setTransition({ volume: Math.min(1, Math.max(0, (Number(e.target.value) || 0) / 100)) })}
+                />
+              </label>
+              <label title="Where the stinger's sound goes. If your Desktop audio channel records your speakers, use Monitor only: monitoring on top of that would put the sound on stream twice.">
+                <span>Sound</span>
+                <select
+                  className="input sm"
+                  value={transition.monitor}
+                  onChange={(e) => setTransition({ monitor: e.target.value as AudioMonitor })}
+                >
+                  {MONITOR_OPTIONS.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
             </>
           ) : (
             transition.kind !== 'cut' && (

@@ -222,9 +222,20 @@ export interface SceneTransition {
   path: string
   /** Stinger: how far into the video the scene underneath is swapped, ms. */
   cutMs: number
+  /** Stinger: how loud its sound is, 0-1. */
+  volume: number
+  /** Stinger: whether its sound goes to the stream, to the streamer, or both. */
+  monitor: AudioMonitor
 }
 
-export const DEFAULT_TRANSITION: SceneTransition = { kind: 'cut', durationMs: 400, path: '', cutMs: 500 }
+export const DEFAULT_TRANSITION: SceneTransition = {
+  kind: 'cut',
+  durationMs: 400,
+  path: '',
+  cutMs: 500,
+  volume: 1,
+  monitor: 'off'
+}
 
 export const MAX_TRANSITION_MS = 5000
 export type TextAlign = 'left' | 'center' | 'right'
@@ -1214,6 +1225,32 @@ export function switchCollection(studio: StudioConfig, id: string): StudioConfig
   }
 }
 
+/**
+ * The same scenes under ids of their own, so nothing in one collection can
+ * point into another - nested scenes and folders follow their copies.
+ */
+export function copyScenes(
+  from: Scene[],
+  activeSceneId: string,
+  makeId: () => string
+): { scenes: Scene[]; activeSceneId: string } {
+  const sceneIds = new Map(from.map((s) => [s.id, makeId()]))
+  const scenes = from.map((scene) => {
+    const ids = new Map(scene.sources.map((s) => [s.id, makeId()]))
+    return {
+      id: sceneIds.get(scene.id)!,
+      name: scene.name,
+      sources: scene.sources.map((s) => {
+        const out: SceneSource = { ...structuredClone(s), id: ids.get(s.id)! }
+        if (s.groupId && ids.has(s.groupId)) out.groupId = ids.get(s.groupId)!
+        if (s.kind === 'scene') out.sceneId = sceneIds.get(s.sceneId ?? '') ?? ''
+        return out
+      })
+    }
+  })
+  return { scenes, activeSceneId: sceneIds.get(activeSceneId) ?? scenes[0]?.id ?? '' }
+}
+
 /** Starts a new collection - empty, or a copy of the one in use - and switches to it. */
 export function addCollection(
   studio: StudioConfig,
@@ -1225,22 +1262,7 @@ export function addCollection(
   let scenes: Scene[]
   let activeSceneId: string
   if (copy) {
-    // Copies get ids of their own, so nothing in one collection can point into another.
-    const sceneIds = new Map(studio.scenes.map((s) => [s.id, makeId()]))
-    scenes = studio.scenes.map((scene) => {
-      const ids = new Map(scene.sources.map((s) => [s.id, makeId()]))
-      return {
-        id: sceneIds.get(scene.id)!,
-        name: scene.name,
-        sources: scene.sources.map((s) => {
-          const out: SceneSource = { ...structuredClone(s), id: ids.get(s.id)! }
-          if (s.groupId && ids.has(s.groupId)) out.groupId = ids.get(s.groupId)!
-          if (s.kind === 'scene') out.sceneId = sceneIds.get(s.sceneId ?? '') ?? ''
-          return out
-        })
-      }
-    })
-    activeSceneId = sceneIds.get(studio.activeSceneId) ?? scenes[0].id
+    ;({ scenes, activeSceneId } = copyScenes(studio.scenes, studio.activeSceneId, makeId))
   } else {
     activeSceneId = makeId()
     scenes = [{ id: activeSceneId, name: 'Scene', sources: [] }]
@@ -1289,7 +1311,9 @@ export function ensureTransition(raw: Partial<SceneTransition> | undefined): Sce
     kind: TRANSITIONS.some((t) => t.value === raw?.kind) ? raw!.kind! : base.kind,
     durationMs: clamp(Math.round(num(raw?.durationMs, base.durationMs)), 50, MAX_TRANSITION_MS),
     path: typeof raw?.path === 'string' ? raw.path : '',
-    cutMs: clamp(Math.round(num(raw?.cutMs, base.cutMs)), 0, 60000)
+    cutMs: clamp(Math.round(num(raw?.cutMs, base.cutMs)), 0, 60000),
+    volume: clamp(num(raw?.volume, base.volume), 0, 1),
+    monitor: raw?.monitor === 'monitor' || raw?.monitor === 'both' ? raw.monitor : 'off'
   }
 }
 

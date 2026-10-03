@@ -40,6 +40,21 @@ export interface AccountState {
   /** The last thing that went wrong, in words. */
   error: string
   siteUrl: string
+  /** Whether every change is sent to the account. Off, nothing goes until asked for. */
+  autoBackup: boolean
+}
+
+/** One of the earlier versions of the scenes the account keeps. */
+export interface StudioVersion {
+  id: string
+  /** When it was last written, ms. */
+  saved: number
+  device: string
+  deviceName: string
+  /** `earlier` is the one backup kept from before versions were. */
+  kind: 'auto' | 'manual' | 'earlier'
+  scenes: number
+  bytes: number
 }
 
 /** A pack the account owns, as the app's library lists it. */

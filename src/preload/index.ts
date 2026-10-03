@@ -18,7 +18,7 @@ import type {
 import type { GameSuggestion } from '@shared/gamematch'
 import type { SlobsCollection, SlobsImport, SlobsOptions } from '@shared/slobs'
 import type { Pack } from '@shared/pack'
-import type { AccountState, LibraryPack } from '@shared/site'
+import type { AccountState, LibraryPack, StudioVersion } from '@shared/site'
 import type {
   AudioDevice,
   BrowserFrame,
@@ -26,6 +26,7 @@ import type {
   BrowserSourceOptions,
   CaptureSource,
   DisplayInfo,
+  Scene,
   StudioConfig
 } from '@shared/studio'
 
@@ -133,6 +134,15 @@ const api = {
   signInAccount: (): Promise<{ error: string }> => ipcRenderer.invoke('account:sign-in'),
   cancelAccountSignIn: (): void => ipcRenderer.send('account:cancel'),
   signOutAccount: (): Promise<void> => ipcRenderer.invoke('account:sign-out'),
+  /** Whether this PC sends every change of its scenes to the account. */
+  setAutoBackup: (on: boolean): void => ipcRenderer.send('account:auto-backup', on),
+  /** Sends the scenes to the account now, as a version of their own. */
+  backUpNow: (): void => ipcRenderer.send('account:back-up-now'),
+  /** The earlier versions of the scenes the account keeps. */
+  getBackups: (): Promise<{ versions: StudioVersion[]; error: string }> => ipcRenderer.invoke('account:versions'),
+  /** One earlier version's scenes. */
+  getBackup: (id: string): Promise<{ scenes: Scene[]; activeSceneId: string; name: string; error: string }> =>
+    ipcRenderer.invoke('account:version', id),
   /** The packs the account owns. */
   getLibrary: (): Promise<{ packs: LibraryPack[]; error: string }> => ipcRenderer.invoke('account:library'),
   /** Fetches an owned pack into the vault; answers with its scenes and where its files are. */

@@ -313,6 +313,42 @@ try {
   check('something that is not a studio is refused', (await again.call('/api/app/studio', { method: 'PUT', body: '{"scenes":"no"}' })).status === 400)
   check('and so is something enormous', (await again.call('/api/app/studio', { method: 'PUT', body: JSON.stringify({ scenes: [], pad: 'x'.repeat(2_200_000) }) })).status === 413)
 
+  // ---- earlier versions of the scenes ----------------------------------------
+  const versions = async (pc) => (await (await pc.call('/api/app/studio/versions')).json()).versions
+  const scenesNamed = (...names) => JSON.stringify({ scenes: names.map((name, i) => ({ id: `s${i}`, name, sources: [] })), activeSceneId: 's0' })
+  const put = (pc, body, manual = false) =>
+    mf.dispatchFetch(ORIGIN + '/api/app/studio', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${pc.token}`, 'content-type': 'application/json', ...(manual ? { 'x-hydracast-backup': 'manual' } : {}) },
+      body
+    })
+  let listed = await versions(again)
+  check('a save is kept as a version', listed.length === 1 && listed[0].kind === 'auto' && listed[0].scenes === 1 && listed[0].deviceName === 'Streaming PC')
+  await put(again, scenesNamed('Mine', 'Pause'))
+  listed = await versions(again)
+  check('saves made while editing update that version instead of piling up', listed.length === 1 && listed[0].scenes === 2)
+  await put(again, scenesNamed('Mine', 'Pause', 'End'), true)
+  check('a backup asked for by hand starts a version of its own', (listed = await versions(again)).length === 2 && listed[0].kind === 'manual')
+  await put(again, scenesNamed('Mine'))
+  check('and the next automatic save does not overwrite it', (listed = await versions(again)).length === 3 && listed[1].kind === 'manual' && listed[1].scenes === 3)
+  await put(fourth, scenesNamed('Laptop'))
+  check('another PC\'s save is a version of its own', (await versions(again)).length === 4)
+  const older = await again.call(`/api/app/studio/versions/${listed[1].id}`)
+  check('an earlier version can be fetched whole', older.status === 200 && (await older.text()) === scenesNamed('Mine', 'Pause', 'End'))
+  check('but not by another account', (await stranger.call(`/api/app/studio/versions/${listed[1].id}`)).status === 404 && (await versions(stranger)).length === 0)
+  check('the latest is still where older copies of the app look', (await (await again.call('/api/app/studio')).text()) === scenesNamed('Laptop'))
+  for (let i = 0; i < 12; i++) await put(again, scenesNamed(`Take ${i}`), true)
+  listed = await versions(again)
+  check('only the last ten versions are kept, newest first', listed.length === 10 && JSON.parse(await (await again.call(`/api/app/studio/versions/${listed[0].id}`)).text()).scenes[0].name === 'Take 11' && listed.every((v, i) => !i || v.id < listed[i - 1].id))
+
+  // A backup saved before versions existed becomes the first of them.
+  const bucket = await mf.getR2Bucket('PACKS')
+  const strangerId = (await (await stranger.call('/api/app/me')).json()).user.id
+  await bucket.put(`studio/${strangerId}.json`, scenesNamed('Before', 'Pause'), { customMetadata: { saved: String(Date.now() - 86_400_000), device: 'device-old' } })
+  await put(stranger, scenesNamed('After'))
+  listed = await versions(stranger)
+  check('the backup kept before versions existed is not lost to the next save', listed.length === 2 && listed[1].kind === 'earlier' && listed[1].scenes === 2 && listed[0].scenes === 1)
+
   // ---- taking a pack off sale ------------------------------------------------
   await seller.post(`${packPath}/delete`, {})
   check('a pack with buyers is taken off sale, not destroyed', (await one('SELECT status FROM packs')).status === 'withdrawn')

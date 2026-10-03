@@ -20,6 +20,14 @@ export const MAX_DEVICES = 3
 export const LICENCE_DAYS = 7
 const LINK_MINUTES = 10
 const MAX_STUDIO_BYTES = 2 * 1024 * 1024
+/** How many earlier versions of an account's scenes are kept to go back to. */
+export const STUDIO_VERSIONS = 10
+/**
+ * Automatic saves come seconds apart while someone is editing. Within this
+ * long of the version they started, they update it rather than start another,
+ * so a busy evening cannot push yesterday's scenes out of the history.
+ */
+const AUTO_VERSION_MS = 60 * 60 * 1000
 
 const encoder = new TextEncoder()
 const b64 = (bytes: ArrayBuffer): string => btoa(String.fromCharCode(...new Uint8Array(bytes)))
@@ -40,6 +48,7 @@ export interface AppUser {
   name: string
   avatar: string
   deviceId: string
+  deviceName: string
   tokenHash: string
 }
 
@@ -49,11 +58,12 @@ export async function appUser(request: Request, env: Env): Promise<AppUser | nul
   if (!token) return null
   const tokenHash = await sha256(token)
   const row = await env.DB.prepare(
-    `SELECT users.id, users.name, users.avatar, app_tokens.device_id AS deviceId FROM app_tokens
+    `SELECT users.id, users.name, users.avatar, app_tokens.device_id AS deviceId,
+       app_tokens.device_name AS deviceName FROM app_tokens
      JOIN users ON users.id = app_tokens.user_id WHERE app_tokens.token_hash = ?`
   )
     .bind(tokenHash)
-    .first<{ id: string; name: string; avatar: string; deviceId: string }>()
+    .first<{ id: string; name: string; avatar: string; deviceId: string; deviceName: string }>()
   return row ? { ...row, tokenHash } : null
 }
 
@@ -285,6 +295,17 @@ export async function appApi(request: Request, env: Env, path: string): Promise<
     return json({ licences, revoked })
   }
 
+  // Earlier versions of the scenes, newest first, and any one of them in full.
+  if (path === '/api/app/studio/versions' && method === 'GET') {
+    return json({ versions: (await studioVersions(env, user.id)).map(({ key: _key, ...version }) => version) })
+  }
+  const version = /^\/api\/app\/studio\/versions\/(\d{13})$/.exec(path)
+  if (version && method === 'GET') {
+    const object = await env.PACKS.get(versionKey(user.id, version[1]))
+    if (!object) return fail(404, 'That version is no longer kept')
+    return new Response(object.body, { headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } })
+  }
+
   // The account's scenes and sources, kept so a new PC starts where the last one left off.
   if (path === '/api/app/studio') {
     const key = `studio/${user.id}.json`
@@ -310,14 +331,114 @@ export async function appApi(request: Request, env: Env, path: string): Promise<
       } catch {
         return fail(400, 'That is not a studio')
       }
-      const saved = Date.now()
-      await env.PACKS.put(key, text, {
-        httpMetadata: { contentType: 'application/json' },
-        customMetadata: { saved: String(saved), device: user.deviceId }
-      })
-      return json({ saved })
+      // Older copies of the app say nothing, and they save on every change.
+      const kind = request.headers.get('x-hydracast-backup') === 'manual' ? 'manual' : 'auto'
+      try {
+        const saved = await saveStudio(env, user, key, text, kind)
+        return json({ saved })
+      } catch {
+        return fail(503, 'File storage is not available right now')
+      }
     }
   }
 
   return fail(404, 'Hydracast asked for something the site does not have')
+}
+
+/* ------------------------------------------------------- scene versions ---*/
+
+/** A saved version of an account's scenes, as the app lists them. */
+interface StudioVersion {
+  key: string
+  /** When the version was started; also its name. */
+  id: string
+  /** When it was last written. */
+  saved: number
+  device: string
+  deviceName: string
+  /** `auto` saves as things change; `manual` was asked for; `earlier` is a backup from before versions were kept. */
+  kind: 'auto' | 'manual' | 'earlier'
+  scenes: number
+  bytes: number
+}
+
+const versionKey = (user: string, id: string): string => `studio/${user}/${id}.json`
+
+async function studioVersions(env: Env, user: string): Promise<StudioVersion[]> {
+  // `include` is missing from the bundled types but is what makes R2 return the metadata.
+  const listed = await env.PACKS.list({ prefix: `studio/${user}/`, include: ['customMetadata'], limit: 1000 } as R2ListOptions)
+  const versions: StudioVersion[] = []
+  for (const object of listed.objects) {
+    const id = /\/(\d{13})\.json$/.exec(object.key)?.[1]
+    if (!id) continue
+    const meta = object.customMetadata ?? {}
+    versions.push({
+      key: object.key,
+      id,
+      saved: Number(meta.saved) || Number(id),
+      device: meta.device ?? '',
+      deviceName: meta.deviceName ?? '',
+      kind: meta.kind === 'manual' || meta.kind === 'earlier' ? meta.kind : 'auto',
+      scenes: Number(meta.scenes) || 0,
+      bytes: object.size
+    })
+  }
+  return versions.sort((a, b) => b.id.localeCompare(a.id))
+}
+
+const sceneCount = (text: string): number => {
+  try {
+    const scenes = (JSON.parse(text) as { scenes?: unknown }).scenes
+    return Array.isArray(scenes) ? scenes.length : 0
+  } catch {
+    return 0
+  }
+}
+
+/**
+ * Saves the scenes as the latest, and as a version that can be gone back to.
+ * The latest stays where it always was, for copies of the app that know
+ * nothing of versions.
+ */
+async function saveStudio(env: Env, user: AppUser, key: string, text: string, kind: 'auto' | 'manual'): Promise<number> {
+  const saved = Date.now()
+  let versions = await studioVersions(env, user.id)
+
+  // The single backup kept before versions existed is the first of them, not lost to the next save.
+  if (!versions.length) {
+    const before = await env.PACKS.get(key)
+    if (before) {
+      const old = await before.text()
+      const at = Number(before.customMetadata?.saved) || before.uploaded.getTime()
+      const id = String(Math.min(at, saved - 1)).padStart(13, '0')
+      await env.PACKS.put(versionKey(user.id, id), old, {
+        httpMetadata: { contentType: 'application/json' },
+        customMetadata: { saved: String(at), device: before.customMetadata?.device ?? '', deviceName: '', kind: 'earlier', scenes: String(sceneCount(old)) }
+      })
+      versions = await studioVersions(env, user.id)
+    }
+  }
+
+  const newest = versions[0]
+  const carryOn =
+    kind === 'auto' && newest?.kind === 'auto' && newest.device === user.deviceId && saved - Number(newest.id) < AUTO_VERSION_MS
+  // A version is named for when it started; two in the same millisecond still get a name each.
+  const id = carryOn ? newest.id : String(newest && saved <= Number(newest.id) ? Number(newest.id) + 1 : saved)
+  const metadata = {
+    saved: String(saved),
+    device: user.deviceId,
+    deviceName: user.deviceName,
+    kind,
+    scenes: String(sceneCount(text))
+  }
+  await env.PACKS.put(versionKey(user.id, id), text, { httpMetadata: { contentType: 'application/json' }, customMetadata: metadata })
+  await env.PACKS.put(key, text, {
+    httpMetadata: { contentType: 'application/json' },
+    customMetadata: { saved: String(saved), device: user.deviceId }
+  })
+
+  const kept = carryOn ? versions : [{ id } as StudioVersion, ...versions]
+  const gone = kept.slice(STUDIO_VERSIONS).map((v) => v.key)
+  if (gone.length) await env.PACKS.delete(gone)
+  return saved
 }
