@@ -144,7 +144,11 @@ export function buildArgs(platform: Platform, sourceUrl: string, sourceFps: numb
   } else {
     const enc = encoderName(platform)
     const bitrate = Math.max(100, Math.round(v.videoBitrate))
-    const bufsize = v.bufferSize > 0 ? Math.round(v.bufferSize) : bitrate * 2
+    // Kick's ingest (Amazon IVS) drops a stream that runs over its cap even
+    // briefly - a full-screen stinger is enough - so its buffer is held to one
+    // second, which keeps every stretch of the stream near the set rate.
+    const auto = platform.kind === 'kick' ? bitrate : bitrate * 2
+    const bufsize = v.bufferSize > 0 ? Math.round(v.bufferSize) : auto
     const fps = v.fps > 0 ? v.fps : sourceFps > 0 ? Math.round(sourceFps) : 30
     const gop = Math.max(1, Math.round(fps * (v.keyframeInterval || 2)))
 

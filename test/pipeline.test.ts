@@ -92,6 +92,10 @@ async function main() {
     reArgs.includes('-b:v 1500k') && reArgs.includes('-maxrate 1500k') && reArgs.includes('libx264')
   )
   check('keyframe interval derived from source fps', reArgs.includes('-g 60'))
+  check('a buffer of two seconds by default', reArgs.includes('-bufsize 3000k'))
+  const kick = { ...platform, kind: 'kick' as const, video: { ...platform.video, mode: 'reencode' as const, videoBitrate: 8000 } }
+  check('Kick gets a buffer of one second', buildArgs(kick, 'rtmp://src/live/k', 60).join(' ').includes('-bufsize 8000k'))
+  check('unless one is set', buildArgs({ ...kick, video: { ...kick.video, bufferSize: 12000 } }, 'rtmp://src/live/k', 60).join(' ').includes('-bufsize 12000k'))
 
   const scaled = buildArgs(
     { ...platform, video: { ...platform.video, mode: 'reencode', scale: '1280x720', fps: 30 } },
