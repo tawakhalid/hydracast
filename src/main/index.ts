@@ -185,6 +185,12 @@ function createWindow(): void {
   })
 
   mainWindow.on('ready-to-show', () => mainWindow?.show())
+  // Browser sources and projectors are windows too, so 'window-all-closed'
+  // never fires while one is open. Closing the main window is closing the app.
+  mainWindow.on('closed', () => {
+    mainWindow = null
+    if (process.platform !== 'darwin') app.quit()
+  })
   mainWindow.on('maximize', () => send('window-state', { maximized: true }))
   mainWindow.on('unmaximize', () => send('window-state', { maximized: false }))
 
@@ -1385,10 +1391,13 @@ if (!gotLock) {
   app.quit()
 } else {
   app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore()
-      mainWindow.focus()
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      createWindow()
+      return
     }
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    mainWindow.show()
+    mainWindow.focus()
   })
 
   void app.whenReady().then(async () => {
