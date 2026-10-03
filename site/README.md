@@ -112,7 +112,8 @@ Locally only email-and-password sign-in works unless you put provider credential
 
 5. **The installer** - upload it so `/download` has something to give:
    `npx wrangler r2 object put hydracast-packs/releases/Hydracast-Setup.exe --file <installer>`,
-   or set `DOWNLOAD_URL` to wherever it is hosted.
+   or set `DOWNLOAD_URL` to wherever it is hosted. The portable build goes to
+   `releases/Hydracast-Portable.exe` and is served at `/download/portable` (always from the bucket).
 
 6. **The app** - set `DEFAULT_SITE_URL` in `src/shared/site.ts` to the site's address before
    building a release.

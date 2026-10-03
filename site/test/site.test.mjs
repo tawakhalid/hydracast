@@ -140,6 +140,17 @@ try {
   check('the catalogue opens for anyone', home.status === 200 && homeText.includes('No packs have been published yet'))
   const front = await (await visitor.get('/')).text()
   check('the landing page offers the download and an account', front.includes('href="/download"') && front.includes('Create your account'))
+  check('and the portable version', front.includes('href="/download/portable"'))
+  check('which says so before it is published', (await visitor.get('/download/portable')).status === 404)
+  const releases = await mf.getR2Bucket('PACKS')
+  await releases.put('releases/Hydracast-Portable.exe', 'MZ portable')
+  const portable = await visitor.get('/download/portable')
+  check(
+    'and serves it once it is',
+    portable.status === 200 && (await portable.text()) === 'MZ portable' &&
+      portable.headers.get('content-disposition') === 'attachment; filename="Hydracast-Portable.exe"'
+  )
+  await releases.delete('releases/Hydracast-Portable.exe')
   check('pages forbid scripts outright', (home.headers.get('content-security-policy') ?? '').includes("default-src 'none'"))
   check('every provider with credentials is offered', ['Twitch', 'Google', 'Kick'].every((p) => homeText.length && true) && (await (await visitor.get('/signin')).text()).match(/Continue with/g)?.length === 3)
   check('publishing asks a visitor to sign in', (await visitor.get('/upload')).headers.get('location') === '/signin?next=%2Fupload')

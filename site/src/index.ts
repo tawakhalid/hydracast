@@ -1004,6 +1004,7 @@ async function landing(env: Env, viewer: Viewer | null): Promise<Response> {
           ? html`<a class="btn" href="/library">Your library</a>`
           : html`<a class="btn" href="/signin">Create your account</a>`}
       </div>
+      <p><a class="hint" href="/download/portable"><u>Or get the portable version</u></a> - one file that runs without installing.</p>
     </section>
 
     <div class="features">
@@ -1029,17 +1030,22 @@ async function landing(env: Env, viewer: Viewer | null): Promise<Response> {
   return respond(page('Multistream studio', viewer, body))
 }
 
-/** The installer: wherever DOWNLOAD_URL says, or the copy kept in this site's storage. */
-async function installer(env: Env): Promise<Response> {
-  if (env.DOWNLOAD_URL && /^https:\/\//.test(env.DOWNLOAD_URL)) return Response.redirect(env.DOWNLOAD_URL, 302)
-  const object = await env.PACKS.get('releases/Hydracast-Setup.exe')
+/**
+ * The installer: wherever DOWNLOAD_URL says, or the copy kept in this site's
+ * storage. The portable build, which runs without installing, is only ever
+ * kept here.
+ */
+async function installer(env: Env, portable = false): Promise<Response> {
+  if (!portable && env.DOWNLOAD_URL && /^https:\/\//.test(env.DOWNLOAD_URL)) return Response.redirect(env.DOWNLOAD_URL, 302)
+  const name = portable ? 'Hydracast-Portable.exe' : 'Hydracast-Setup.exe'
+  const object = await env.PACKS.get(`releases/${name}`)
   if (!object) {
-    return respond(page('Download', null, html`<div class="empty">The installer has not been published here yet.</div>`), 404)
+    return respond(page('Download', null, html`<div class="empty">The ${portable ? 'portable version' : 'installer'} has not been published here yet.</div>`), 404)
   }
   return new Response(object.body, {
     headers: {
       'content-type': 'application/octet-stream',
-      'content-disposition': 'attachment; filename="Hydracast-Setup.exe"',
+      'content-disposition': `attachment; filename="${name}"`,
       'content-length': String(object.size),
       'cache-control': 'public, max-age=300'
     }
@@ -1443,6 +1449,7 @@ export default {
     // The app signs its requests with a token of its own, not the site's cookie.
     if (path.startsWith('/api/app/')) return appApi(request, env, path)
     if (path === '/download' && method === 'GET') return installer(env)
+    if (path === '/download/portable' && method === 'GET') return installer(env, true)
 
     const viewer = await currentViewer(request, env)
     const signInFirst = (): Response => redirect(`/signin?next=${encodeURIComponent(path)}`)
