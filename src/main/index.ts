@@ -65,6 +65,7 @@ import { Vault } from './vault'
 import { closeVault, setVaultReader } from './media'
 import { readPack, withoutData } from '@shared/pack'
 import { DEFAULT_SITE_URL, LICENCE_PUBLIC_KEY } from '@shared/site'
+import { checkForUpdate, initUpdater, installUpdate, stopUpdater, updateState } from './updater'
 import { ensureStudio } from '@shared/studio'
 import os from 'os'
 import { discardPack, installPackFiles, openPack, writePack } from './packs'
@@ -1408,6 +1409,11 @@ function registerIpc(): void {
   })
   ipcMain.handle('system:open-external', (_e, url: string) => openSafely(url))
 
+  ipcMain.handle('update:get', () => updateState())
+  ipcMain.handle('update:check', () => checkForUpdate())
+  // Restarting ends a broadcast, so it is refused while one is running.
+  ipcMain.handle('update:install', () => !snapshot().broadcasting && installUpdate())
+
   ipcMain.on('window:minimize', () => mainWindow?.minimize())
   ipcMain.on('window:maximize', () => {
     if (!mainWindow) return
@@ -1456,6 +1462,11 @@ if (!gotLock) {
     registerIpc()
     createWindow()
     await bootServices()
+    initUpdater({
+      feed: `${DEFAULT_SITE_URL}/updates`,
+      log: (level, message) => log(level, 'update', message),
+      changed: (state) => send('update', state)
+    })
     registerHotkeys()
 
     app.on('activate', () => {
@@ -1476,6 +1487,7 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', async () => {
   if (tickTimer) clearInterval(tickTimer)
+  stopUpdater()
   chat?.dispose()
   auth?.dispose()
   viewers?.dispose()

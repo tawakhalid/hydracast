@@ -194,7 +194,18 @@ select {
  * Each child is now addressed directly at equal specificity, so the order below
  * is the order on screen and nothing has to out-specify anything.
  */
-.app > .titlebar {
+.app > .update-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 7px 14px;
+  font-size: 13px;
+  background: rgba(124, 92, 255, 0.16);
+  border-bottom: 1px solid var(--stroke-hi);
+}
+
+.titlebar {
   position: relative;
   /* Above .body: the title bar sets backdrop-filter and so is a stacking
      context, meaning the layout menu inside it cannot rise past .body on its

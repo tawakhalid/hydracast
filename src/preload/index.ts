@@ -19,6 +19,7 @@ import type { GameSuggestion } from '@shared/gamematch'
 import type { SlobsCollection, SlobsImport, SlobsOptions } from '@shared/slobs'
 import type { Pack } from '@shared/pack'
 import type { AccountState, LibraryPack, StudioVersion } from '@shared/site'
+import type { UpdateState } from '@shared/update'
 import type {
   AudioDevice,
   BrowserFrame,
@@ -240,6 +241,16 @@ const api = {
     const handler = (_e: unknown, event: ActivityEvent): void => cb(event)
     ipcRenderer.on('activity-event', handler)
     return () => ipcRenderer.removeListener('activity-event', handler)
+  },
+  /** What is known about a newer version of the app. */
+  getUpdate: (): Promise<UpdateState> => ipcRenderer.invoke('update:get'),
+  checkUpdate: (): Promise<UpdateState> => ipcRenderer.invoke('update:check'),
+  /** Closes the app and installs the waiting update. False when none is waiting, or a broadcast is running. */
+  installUpdate: (): Promise<boolean> => ipcRenderer.invoke('update:install'),
+  onUpdate: (cb: (state: UpdateState) => void): (() => void) => {
+    const handler = (_e: unknown, state: UpdateState): void => cb(state)
+    ipcRenderer.on('update', handler)
+    return () => ipcRenderer.removeListener('update', handler)
   },
   onLog: (cb: (l: LogEntry) => void): (() => void) => {
     const handler = (_e: unknown, l: LogEntry): void => cb(l)

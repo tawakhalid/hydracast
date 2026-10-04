@@ -159,6 +159,18 @@ try {
       portable.headers.get('content-disposition') === 'attachment; filename="Hydracast-Portable.exe"'
   )
   await releases.delete('releases/Hydracast-Portable.exe')
+
+  // What installed copies read to update themselves.
+  check('there is no update announcement before a release is published', (await visitor.get('/updates/latest.yml')).status === 404)
+  await releases.put('releases/latest.yml', ['version: 2.0.1', 'path: Hydracast-Setup-2.0.1.exe', ''].join(String.fromCharCode(10)))
+  await releases.put('releases/Hydracast-Setup-2.0.1.exe', 'MZ setup')
+  await releases.put('releases/secret.txt', 'not for anyone')
+  const announced = await visitor.get('/updates/latest.yml')
+  check('the update announcement is served, and never from a stale cache', (await announced.text()).includes('version: 2.0.1') && announced.headers.get('cache-control') === 'no-cache')
+  const setupFile = await visitor.get('/updates/Hydracast-Setup-2.0.1.exe')
+  check('with the installer it names', (await setupFile.text()) === 'MZ setup' && setupFile.headers.get('content-length') === '8')
+  check('and nothing else from that storage', (await visitor.get('/updates/secret.txt')).status === 404 && (await visitor.get('/updates/..%2Fpacks%2Fx')).status === 404 && (await visitor.get('/updates/Hydracast-Portable.exe')).status === 404)
+  for (const key of ['latest.yml', 'Hydracast-Setup-2.0.1.exe', 'secret.txt']) await releases.delete('releases/' + key)
   check('pages forbid scripts outright', (home.headers.get('content-security-policy') ?? '').includes("default-src 'none'"))
   check('every provider with credentials is offered', ['Twitch', 'Google', 'Kick'].every((p) => homeText.length && true) && (await (await visitor.get('/signin')).text()).match(/Continue with/g)?.length === 3)
   check('publishing asks a visitor to sign in', (await visitor.get('/upload')).headers.get('location') === '/signin?next=%2Fupload')

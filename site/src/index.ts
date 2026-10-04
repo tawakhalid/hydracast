@@ -2091,6 +2091,27 @@ async function installer(env: Env, portable = false): Promise<Response> {
   })
 }
 
+/**
+ * What installed copies of Hydracast read to update themselves: `latest.yml`,
+ * which names the newest version and its installer's hash, and that installer.
+ * Nothing else under /updates exists.
+ */
+async function updateFile(env: Env, name: string): Promise<Response> {
+  const announcement = name === 'latest.yml'
+  if (!announcement && !/^Hydracast-Setup-\d+\.\d+\.\d+\.exe$/.test(name)) return new Response('Not found', { status: 404 })
+  const object = await env.PACKS.get(`releases/${name}`)
+  if (!object) return new Response('Not found', { status: 404 })
+  return new Response(object.body, {
+    headers: {
+      'content-type': announcement ? 'text/yaml; charset=utf-8' : 'application/octet-stream',
+      'content-length': String(object.size),
+      'x-content-type-options': 'nosniff',
+      // The announcement changes with each release; an installer of a given version never does.
+      'cache-control': announcement ? 'no-cache' : 'public, max-age=86400'
+    }
+  })
+}
+
 /* -------------------------------------------------------------- library ---*/
 
 async function libraryPage(env: Env, viewer: Viewer, bought: string | null): Promise<Response> {
@@ -2645,6 +2666,7 @@ async function route(request: Request, bound: Env, ctx: ExecutionContext): Promi
     if (path.startsWith('/api/app/')) return appApi(request, env, path)
     if (path === '/download' && method === 'GET') return installer(env)
     if (path === '/download/portable' && method === 'GET') return installer(env, true)
+    if (path.startsWith('/updates/') && method === 'GET') return updateFile(env, path.slice(9))
 
     const viewer = await currentViewer(request, env)
     const signInFirst = (): Response => redirect(`/signin?next=${encodeURIComponent(path)}`)

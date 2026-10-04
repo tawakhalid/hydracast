@@ -88,6 +88,8 @@ import { IDLE_RECORDING } from '@shared/recording'
 import AccountModal from './components/AccountModal'
 import type { AccountState } from '@shared/site'
 import { installPack } from '@shared/pack'
+import type { UpdateState } from '@shared/update'
+import { DEFAULT_SITE_URL } from '@shared/site'
 import type { OpenedPack } from './components/PackModal'
 import StudioPanel from './components/StudioPanel'
 import StudioPreview from './components/StudioPreview'
@@ -168,6 +170,9 @@ export default function App() {
   const [ingestInfo, setIngestInfo] = useState({ ingestUrl: '', streamKey: '', previewUrl: '' })
   const [maximized, setMaximized] = useState(false)
   const [toasts, setToasts] = useState<{ id: number; text: string; kind: 'ok' | 'err' }[]>([])
+  const [update, setUpdate] = useState<UpdateState | null>(null)
+  /** The version whose update notice was closed; a later version shows again. */
+  const [updateHidden, setUpdateHidden] = useState('')
   const [unreadChat, setUnreadChat] = useState(0)
   // The destination whose login is on screen, and whichever auth action is in
   // flight so its buttons can disable without blocking the rest of the UI.
@@ -524,6 +529,8 @@ export default function App() {
     const offSnapshot = api.onSnapshot(setSnapshot)
     const offChat = api.onChatMessage((m) => setMessages((prev) => [...prev.slice(-499), m]))
     const offLog = api.onLog((l) => setLogs((prev) => [...prev.slice(-399), l]))
+    const offUpdate = api.onUpdate(setUpdate)
+    void api.getUpdate().then(setUpdate)
     const offActivity = api.onActivity((e) => setActivity((prev) => [...prev.slice(-399), e]))
     const offConfig = api.onConfig(acceptConfig)
     const offEncode = api.onStudioEncode((generation) => {
@@ -551,6 +558,7 @@ export default function App() {
       offSnapshot()
       offChat()
       offLog()
+      offUpdate()
       offActivity()
       offConfig()
       offEncode()
@@ -1124,6 +1132,40 @@ export default function App() {
         <span />
         <span />
       </div>
+
+      {/* ---------------- a newer version ---------------- */}
+      {update && update.version && update.version !== updateHidden && (update.phase === 'ready' || update.phase === 'available') && (
+        <div className="update-bar">
+          {update.phase === 'ready' ? (
+            <>
+              <span>
+                <b>Hydracast {update.version} is ready.</b> It installs when you close Hydracast
+                {snapshot.broadcasting ? ' - finish your broadcast first.' : ', or now.'}
+              </span>
+              <button
+                className="btn sm primary"
+                disabled={snapshot.broadcasting}
+                title={snapshot.broadcasting ? 'Not while you are live' : undefined}
+                onClick={() => void window.hydracast.installUpdate()}
+              >
+                Restart and update
+              </button>
+            </>
+          ) : (
+            <>
+              <span>
+                <b>Hydracast {update.version} is out.</b> This portable copy cannot update itself - download the new one.
+              </span>
+              <button className="btn sm primary" onClick={() => void window.hydracast.openExternal(`${DEFAULT_SITE_URL}/download/portable`)}>
+                Download
+              </button>
+            </>
+          )}
+          <button className="btn sm ghost" onClick={() => setUpdateHidden(update.version ?? '')}>
+            Later
+          </button>
+        </div>
+      )}
 
       {/* ---------------- title bar ---------------- */}
       <div className="titlebar">
