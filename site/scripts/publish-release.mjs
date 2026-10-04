@@ -56,9 +56,24 @@ function put(key, file, type) {
   console.log('done')
 }
 
+// The version being replaced, so its installer can be cleared out afterwards.
+// Nobody is sent to it once latest.yml names the new one.
+let previous = null
+try {
+  const live = await fetch('https://hydracast.space/updates/latest.yml', { cache: 'no-store' })
+  if (live.ok) previous = /^version:\s*(\d+\.\d+\.\d+)\s*$/m.exec(await live.text())?.[1] ?? null
+} catch {
+  // Without it the old installer simply stays where it is.
+}
+
 console.log(`Publishing Hydracast ${version}\n`)
 put(`releases/Hydracast-Setup-${version}.exe`, setup, 'application/octet-stream')
 put('releases/Hydracast-Setup.exe', setup, 'application/octet-stream')
 put('releases/Hydracast-Portable.exe', portable, 'application/octet-stream')
 put('releases/latest.yml', yml, 'text/yaml')
+if (previous && previous !== version) {
+  process.stdout.write(`Removing releases/Hydracast-Setup-${previous}.exe... `)
+  const run = spawnSync('npx', ['wrangler', 'r2', 'object', 'delete', `${BUCKET}/releases/Hydracast-Setup-${previous}.exe`], { shell: true, encoding: 'utf8' })
+  console.log(run.status === 0 ? 'done' : 'failed - it is only taking up space, and can be removed by hand')
+}
 console.log(`\nDone. Installed copies will find ${version} within a few hours, or the next time they start.`)
