@@ -247,7 +247,7 @@ export default function AccountModal({ account, onClose, onInstall, onRestore, o
               ) : loadError ? (
                 <div className="hint">{loadError}</div>
               ) : packs.length === 0 ? (
-                <div className="hint">Nothing here yet. Packs you buy or publish appear in this list.</div>
+                <div className="hint">Nothing here yet. Packs you add to your library on the site, buy or publish appear in this list.</div>
               ) : (
                 <div className="file-list" style={{ maxHeight: 300 }}>
                   {packs.map((pack) => (

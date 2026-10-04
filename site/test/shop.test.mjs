@@ -89,7 +89,7 @@ const options = (admin = '') => ({
 })
 const mf = new Miniflare(options())
 let db = await mf.getD1Database('DB')
-const schema = ['0001_init.sql', '0002_shop.sql', '0003_preview_video.sql'].map((f) => fs.readFileSync(path.join(here, '..', 'migrations', f), 'utf-8')).join(';')
+const schema = ['0001_init.sql', '0002_shop.sql', '0003_preview_video.sql', '0004_saved_packs.sql'].map((f) => fs.readFileSync(path.join(here, '..', 'migrations', f), 'utf-8')).join(';')
 for (const statement of schema.replace(/--.*$/gm, '').split(';').map((s) => s.trim()).filter(Boolean)) {
   await db.prepare(statement).run()
 }
@@ -283,6 +283,20 @@ try {
   const renewed = await (await app.call('/api/app/licences', { method: 'POST', body: { packs: [packId, '00000000-0000-0000-0000-000000000000'] } })).json()
   check('licences are renewed for what is owned and refused for what is not', !!renewed.licences[packId] && renewed.revoked.length === 1)
   check('the stranger gets no licence for it', (await (await stranger.call('/api/app/licences', { method: 'POST', body: { packs: [packId] } })).json()).revoked[0] === packId)
+
+  // ---- free packs added to a library on the site -----------------------------
+  const freeSent = await seller.post('/upload', uploadForm())
+  const freePath = (freeSent.headers.get('location') ?? '').split('?')[0]
+  const freeId = freePath.split('/').pop()
+  check('a pack waiting for review cannot be added to a library', (await other.post(`${freePath}/save`, {})).status === 404)
+  await admin.post(`/admin${freePath}`, { decision: 'approved' })
+  check('a paid pack cannot be added for nothing', (await other.post(`${packPath}/save`, {})).status === 303 && (await (await stranger.call('/api/app/library')).json()).packs.length === 0)
+  await other.post(`${freePath}/save`, {})
+  const kept = (await (await stranger.call('/api/app/library')).json()).packs
+  check('a free pack added on the site is in the app\'s library', kept.length === 1 && kept[0].id === freeId && !kept[0].paid && !kept[0].mine)
+  check('and the app is given it', (await stranger.call(`/api/app/packs/${freeId}`)).status === 200)
+  await seller.post(`${freePath}/delete`, {})
+  check('a deleted pack leaves every library', (await one('SELECT COUNT(*) AS n FROM saved_packs')).n === 0 && (await (await stranger.call('/api/app/library')).json()).packs.length === 0)
 
   // ---- how many PCs ----------------------------------------------------------
   const second = hydracast('device-cccccccc', 'Laptop')

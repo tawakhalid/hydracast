@@ -58,7 +58,7 @@ const mf = new Miniflare({
 })
 
 let db = await mf.getD1Database('DB')
-const schema = ['0001_init.sql', '0002_shop.sql', '0003_preview_video.sql'].map((f) => fs.readFileSync(path.join(here, '..', 'migrations', f), 'utf-8')).join(';')
+const schema = ['0001_init.sql', '0002_shop.sql', '0003_preview_video.sql', '0004_saved_packs.sql'].map((f) => fs.readFileSync(path.join(here, '..', 'migrations', f), 'utf-8')).join(';')
 for (const statement of schema.replace(/--.*$/gm, '').split(';').map((s) => s.trim()).filter(Boolean)) {
   await db.prepare(statement).run()
 }
@@ -298,6 +298,33 @@ try {
   const feed = await (await visitor.get('/api/packs')).json()
   check('the catalogue feed lists it with its links', feed.length === 1 && feed[0].download === `${ORIGIN}${packPath}/download` && feed[0].creator === 'Ada iL/i')
   check('its creator\'s page lists it', (await (await visitor.get(`/u/${await ada.userId()}`)).text()).includes(packPath))
+  check('it is counted under its kind', /href="\/packs\?category=overlay"[^>]*>[\s\S]*?Overlays <span class="n">1<\/span>/.test(await (await visitor.get('/packs')).text()))
+  check('and the free filter finds it', (await (await visitor.get('/packs?price=free')).text()).includes(packPath) && !(await (await visitor.get('/packs?price=paid')).text()).includes(packPath))
+
+  // ---- a library of free packs -------------------------------------------------
+  const visitorView = await (await visitor.get(packPath)).text()
+  check('a visitor is asked to sign in to add a free pack to a library', visitorView.includes(`/signin?next=${encodeURIComponent(packPath)}`))
+  const keeper = browser()
+  await keeper.post('/signup', { name: 'Kim', email: 'kim@example.com', password: 'a long enough password' })
+  check('someone signed in can add it', (await (await keeper.post(`${packPath}/save`, {})).text()).includes('is in your library'))
+  check('twice does no harm', (await keeper.post(`${packPath}/save`, {})).status === 200 && (await db.prepare('SELECT COUNT(*) AS n FROM saved_packs').first()).n === 1)
+  check('the page then says so', (await (await keeper.get(packPath)).text()).includes('In your library'))
+  check('and it is on their library page', (await (await keeper.get('/library')).text()).includes(packPath))
+  check('nobody can add it from another site', (await keeper.post(`${packPath}/save`, {}, { origin: 'https://evil.example' })).status === 403)
+  check('a visitor cannot add one', (await visitor.post(`${packPath}/save`, {})).status === 303)
+  check('it can be taken out again', (await (await keeper.post(`${packPath}/unsave`, {})).text()).includes('taken out of your library') && !(await (await keeper.get('/library')).text()).includes(packPath))
+  await keeper.post(`${packPath}/save`, {})
+
+  // ---- icons -------------------------------------------------------------------
+  check('every page names the icon', visitorView.includes('href="/favicon.ico"') && visitorView.includes('src="/logo.png"'))
+  for (const [file, type] of [['/favicon.ico', 'image/x-icon'], ['/logo.png', 'image/png'], ['/apple-touch-icon.png', 'image/png'], ['/icon-192.png', 'image/png']]) {
+    const res = await visitor.get(file)
+    const bytes = new Uint8Array(await res.arrayBuffer())
+    const real = type === 'image/png' ? bytes[0] === 0x89 && bytes[1] === 0x50 : bytes[0] === 0 && bytes[2] === 1
+    check(`${file} is served`, res.status === 200 && res.headers.get('content-type') === type && real)
+  }
+  const css = visitorView.match(/href="(\/style\.css\?v=\w+)"/)?.[1]
+  check('the stylesheet is linked by version', !!css && (await visitor.get(css)).status === 200)
 
   // ---- preview videos --------------------------------------------------------
   // The start of a WebM file, then enough after it to ask for parts of.
@@ -316,7 +343,7 @@ try {
   const shownText = await shownPage.text()
   check('the pack page plays it, muted and looping, over the picture', /<video[^>]*src="\/packs\/[0-9a-f-]{36}\/video"[^>]*autoplay[^>]*muted[^>]*loop/.test(shownText.replace(/\s+/g, ' ')) && shownText.includes(`poster="${packPath}/preview"`))
   check('which the page allows', (shownPage.headers.get('content-security-policy') ?? '').includes("media-src 'self'"))
-  check('the catalogue card says it has a video', (await (await visitor.get('/packs')).text()).includes('&#9654; Video'))
+  check('the catalogue card says it has a video', (await (await visitor.get('/packs')).text()).includes('title="Has a preview video"'))
   const whole = await visitor.get(`${packPath}/video`)
   check('the video is served whole, as what it is', whole.status === 200 && whole.headers.get('content-type') === 'video/webm' && (await whole.arrayBuffer()).byteLength === 1000 && whole.headers.get('accept-ranges') === 'bytes')
   const part = await visitor.get(`${packPath}/video`, { range: 'bytes=10-19' })

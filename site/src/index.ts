@@ -33,8 +33,9 @@ import {
 } from './auth'
 import { appApi, approveLink, devicesOf, findLink, LICENCE_DAYS, MAX_DEVICES, owns } from './app'
 import { captureOrder, createOrder, currencyOf, money, parsePrice, salesOpen, sendPayout, splitSale } from './shop'
-import type { Safe, Viewer } from './html'
-import { html, megabytes, page, redirect, respond, STYLE } from './html'
+import type { IconName, Safe, Viewer } from './html'
+import { count, html, icon, megabytes, page, redirect, respond, STYLE } from './html'
+import { FAVICON_ICO, ICON_PNG, LOGO_PNG, TOUCH_PNG } from './icons'
 
 export interface Env {
   DB: D1Database
@@ -68,6 +69,32 @@ const CATEGORIES: Record<string, string> = {
   alerts: 'Alerts',
   transition: 'Transitions',
   scene: 'Scenes'
+}
+
+const CATEGORY_ICONS: Record<string, IconName> = {
+  theme: 'sparkles',
+  overlay: 'layers',
+  alerts: 'bell',
+  transition: 'shuffle',
+  scene: 'monitor'
+}
+
+/** What each kind of pack is, in a line, for the category tiles. */
+const CATEGORY_BLURBS: Record<string, string> = {
+  theme: 'Every scene, alert and transition in one look',
+  overlay: 'Frames, labels and layouts over your game',
+  alerts: 'Follows, subs, raids and bits, with sound',
+  transition: 'Stingers that sweep between scenes',
+  scene: 'Starting soon, be right back and ending screens'
+}
+
+/** The icon files, decoded once. */
+const decode = (base64: string): Uint8Array => Uint8Array.from(atob(base64), (c) => c.charCodeAt(0))
+const ICON_FILES: Record<string, { body: Uint8Array; type: string }> = {
+  '/favicon.ico': { body: decode(FAVICON_ICO), type: 'image/x-icon' },
+  '/logo.png': { body: decode(LOGO_PNG), type: 'image/png' },
+  '/apple-touch-icon.png': { body: decode(TOUCH_PNG), type: 'image/png' },
+  '/icon-192.png': { body: decode(ICON_PNG), type: 'image/png' }
 }
 
 const PAGE_SIZE = 24
@@ -161,22 +188,57 @@ function hostsOf(pack: Pack): string[] {
 
 /* ---------------------------------------------------------------- pages ---*/
 
+/** A pack as a tile: its preview with what kind it is and what it costs on top, like a shop shelf. */
 const card = (pack: PackRow): Safe => html`
   <a class="card" href="/packs/${pack.id}">
     <div class="frame">
       <img class="shot" src="/packs/${pack.id}/preview" alt="" loading="lazy" />
-      ${pack.preview_video ? html`<span class="badge" title="Has a preview video">&#9654; Video</span>` : ''}
+      <div class="tags">
+        ${pack.price_cents
+          ? html`<span class="tag paid">${(pack.price_cents / 100).toFixed(2)}</span>`
+          : html`<span class="tag free">Free</span>`}
+        ${pack.has_transition && pack.category !== 'transition' ? html`<span class="tag">+ Transition</span>` : ''}
+        <span class="tag kind right">${icon(CATEGORY_ICONS[pack.category] ?? 'grid', 13)} ${CATEGORIES[pack.category] ?? pack.category}</span>
+      </div>
+      ${pack.preview_video ? html`<span class="play" title="Has a preview video">${icon('play', 14)}</span>` : ''}
     </div>
     <div class="meta">
       <div class="name">${pack.name}</div>
       <div class="by">
-        <span>${pack.owner_name}</span>
-        ${pack.price_cents
-          ? html`<span class="price">${(pack.price_cents / 100).toFixed(2)}</span>`
-          : html`<span class="price free">Free</span>`}
+        <span>by ${pack.owner_name}</span>
+        <span class="stat" title="Downloads">${icon('download', 13)} ${count(pack.downloads)}</span>
       </div>
     </div>
   </a>
+`
+
+/** How many listed packs there are of each kind, and in all. */
+async function categoryCounts(env: Env): Promise<Record<string, number>> {
+  const { results } = await env.DB.prepare(
+    "SELECT category, COUNT(*) AS n FROM packs WHERE status = 'approved' GROUP BY category"
+  ).all<{ category: string; n: number }>()
+  const counts: Record<string, number> = { '': 0 }
+  for (const row of results) {
+    counts[row.category] = row.n
+    counts[''] += row.n
+  }
+  return counts
+}
+
+/** The row of kinds under the header, as on a store's front. */
+const categoryBar = (active: string, counts: Record<string, number>): Safe => html`
+  <div class="cats">
+    <div class="inner">
+      <a class="cat ${active === '' ? 'on' : ''}" href="/packs">${icon('grid', 16)} All packs <span class="n">${counts[''] ?? 0}</span></a>
+      ${Object.entries(CATEGORIES).map(
+        ([id, label]) =>
+          html`<a class="cat ${active === id ? 'on' : ''}" href="/packs?category=${id}"
+            >${icon(CATEGORY_ICONS[id], 16)} ${label} ${counts[id] ? html`<span class="n">${counts[id]}</span>` : ''}</a
+          >`
+      )}
+      <a class="cat ${active === 'free' ? 'on' : ''}" href="/packs?price=free">${icon('gift', 16)} Free</a>
+    </div>
+  </div>
 `
 
 async function browse(request: Request, env: Env, viewer: Viewer | null): Promise<Response> {
@@ -184,10 +246,12 @@ async function browse(request: Request, env: Env, viewer: Viewer | null): Promis
   const q = (url.searchParams.get('q') ?? '').trim().slice(0, 80)
   const category = url.searchParams.get('category') ?? ''
   const sort = url.searchParams.get('sort') === 'popular' ? 'popular' : 'new'
+  const price = ['free', 'paid'].includes(url.searchParams.get('price') ?? '') ? (url.searchParams.get('price') as string) : ''
   const pageNumber = Math.max(1, Number(url.searchParams.get('page')) || 1)
 
   const where = ["packs.status = 'approved'"]
   const args: unknown[] = []
+  if (price) where.push(price === 'free' ? 'packs.price_cents = 0' : 'packs.price_cents > 0')
   if (q) {
     const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`
     where.push("(packs.name LIKE ? ESCAPE '\\' OR packs.description LIKE ? ESCAPE '\\' OR packs.tags LIKE ? ESCAPE '\\')")
@@ -206,37 +270,57 @@ async function browse(request: Request, env: Env, viewer: Viewer | null): Promis
     .all<PackRow>()
 
   const link = (change: Record<string, string>): string => {
-    const params = new URLSearchParams({ q, category, sort, ...change })
+    const params = new URLSearchParams({ q, category, price, sort, ...change })
     for (const [key, value] of [...params]) if (!value || (key === 'sort' && value === 'new')) params.delete(key)
     const query = params.toString()
     return query ? `/packs?${query}` : '/packs'
   }
+  const counts = await categoryCounts(env)
+  const shown = results.slice(0, PAGE_SIZE)
   const more = results.length > PAGE_SIZE
+  const kind = CATEGORIES[category]
+  const title = q ? `Packs matching "${q}"` : kind ? kind : price === 'free' ? 'Free packs' : 'Every pack for Hydracast'
+  const blurb = q
+    ? 'Searched in names, descriptions and tags.'
+    : kind
+      ? `${CATEGORY_BLURBS[category]}. Added to your scenes in one click.`
+      : 'Overlays, alert boxes, transitions and whole themes made by streamers - added to your scenes in one click.'
+  const total = kind ? counts[category] ?? 0 : counts[''] ?? 0
   const body = html`
-    <h1>${q ? `Packs matching "${q}"` : 'Scene packs for Hydracast'}</h1>
-    <p class="sub">Overlays, alert boxes, transitions and whole themes, made by other streamers.</p>
-    <div class="filters">
-      <a class="chip ${category ? '' : 'on'}" href="${link({ category: '', page: '' })}">Everything</a>
-      ${Object.entries(CATEGORIES).map(
-        ([id, label]) =>
-          html`<a class="chip ${category === id ? 'on' : ''}" href="${link({ category: id, page: '' })}">${label}</a>`
-      )}
-      <span style="flex:1"></span>
-      <a class="chip ${sort === 'new' ? 'on' : ''}" href="${link({ sort: 'new', page: '' })}">Newest</a>
-      <a class="chip ${sort === 'popular' ? 'on' : ''}" href="${link({ sort: 'popular', page: '' })}">Most downloaded</a>
+    <section class="banner">
+      <h1>${title}</h1>
+      <p>${blurb}</p>
+      ${q || price ? '' : html`<div class="count"><b>${total}</b>${total === 1 ? 'pack' : 'packs'} listed</div>`}
+    </section>
+    <div class="toolbar">
+      <span class="label">Price</span>
+      <a class="chip ${price === '' ? 'on' : ''}" href="${link({ price: '', page: '' })}">Any</a>
+      <a class="chip ${price === 'free' ? 'on' : ''}" href="${link({ price: 'free', page: '' })}">${icon('gift', 14)} Free</a>
+      <a class="chip ${price === 'paid' ? 'on' : ''}" href="${link({ price: 'paid', page: '' })}">${icon('tag', 14)} Paid</a>
+      <span class="spacer"></span>
+      <span class="label">Sort</span>
+      <a class="chip ${sort === 'new' ? 'on' : ''}" href="${link({ sort: 'new', page: '' })}">${icon('clock', 14)} Newest</a>
+      <a class="chip ${sort === 'popular' ? 'on' : ''}" href="${link({ sort: 'popular', page: '' })}">${icon('trending', 14)} Most downloaded</a>
     </div>
-    ${results.length
-      ? html`<div class="grid">${results.slice(0, PAGE_SIZE).map(card)}</div>`
+    ${shown.length
+      ? html`<div class="grid">${shown.map(card)}</div>`
       : html`<div class="empty">
-          ${q || category ? 'Nothing matches that yet.' : 'No packs have been published yet.'}
+          ${q || category || price ? 'Nothing matches that yet.' : 'No packs have been published yet.'}
           <a href="/upload"><u>Publish the first one</u></a>.
         </div>`}
-    <div class="pager">
-      ${pageNumber > 1 ? html`<a class="btn" href="${link({ page: String(pageNumber - 1) })}">Newer</a>` : ''}
-      ${more ? html`<a class="btn" href="${link({ page: String(pageNumber + 1) })}">Older</a>` : ''}
-    </div>
+    ${pageNumber > 1 || more
+      ? html`<div class="pager">
+          ${pageNumber > 1 ? html`<a class="btn" href="${link({ page: String(pageNumber - 1) })}">${icon('left', 16)} ${sort === 'new' ? 'Newer' : 'Back'}</a>` : ''}
+          <span>Page ${pageNumber}</span>
+          ${more ? html`<a class="btn" href="${link({ page: String(pageNumber + 1) })}">${sort === 'new' ? 'Older' : 'More'} ${icon('right', 16)}</a>` : ''}
+        </div>`
+      : ''}
   `
-  return respond(page('Browse', viewer, body))
+  return respond(
+    page(q ? 'Search' : kind ?? 'Packs', viewer, body, undefined, {
+      strip: categoryBar(price === 'free' && !category ? 'free' : category in CATEGORIES ? category : '', counts)
+    })
+  )
 }
 
 const getPack = (env: Env, id: string): Promise<PackRow | null> =>
@@ -252,20 +336,39 @@ async function packPage(env: Env, pack: PackRow, viewer: Viewer | null, notice?:
   const mine = viewer?.id === pack.owner_id
   const paid = pack.price_cents > 0
   const owned = !!viewer && (await owns(env, viewer.id, pack))
+  const saved = !!viewer && !paid && !mine && (await inLibrary(env, viewer.id, pack.id))
   const price = money(pack.price_cents, currencyOf(env))
-  // A paid pack is never handed out as a file: it reaches its owners through
-  // the app, which keeps it tied to their account.
+  const inApp = html`In Hydracast, open <b>Account</b>, sign in, and press <b>Add to my scenes</b> next to it under <b>Library</b>.`
+  const file = html`<a class="btn wide" href="/packs/${pack.id}/download">${icon('download', 16)} Download the file - ${megabytes(pack.bytes)}</a>`
+  // A free pack can be kept in an account's library, to add from inside the
+  // app, or downloaded as a file. A paid one is never handed out as a file: it
+  // reaches its owners through the app, which keeps it tied to their account.
   const get = !paid
-    ? html`<a class="btn primary" href="/packs/${pack.id}/download">Download - ${megabytes(pack.bytes)}</a>
-        <p class="hint">
-          In Hydracast, open <b>Scenes &amp; sources</b> and press the down arrow at the top of
-          <b>Scenes</b>, then choose this file.
-        </p>`
+    ? pack.status !== 'approved' && !mine && !viewer?.admin
+      ? html`<p class="hint">This pack is not listed.</p>`
+      : mine
+        ? html`<div class="owned">${icon('check', 16)} Your pack - it is in your library</div>
+            <p class="hint">${inApp}</p>
+            ${file}`
+        : saved
+          ? html`<div class="owned">${icon('check', 16)} In your library</div>
+              <p class="hint">${inApp}</p>
+              ${file}
+              <form method="post" action="/packs/${pack.id}/unsave"><button class="link">Remove from your library</button></form>`
+          : html`${viewer
+                ? html`<form method="post" action="/packs/${pack.id}/save">
+                    <button class="primary big wide">${icon('plus', 18)} Add to library - free</button>
+                  </form>`
+                : html`<a class="btn primary big wide" href="/signin?next=${encodeURIComponent(`/packs/${pack.id}`)}">${icon('plus', 18)} Add to library - free</a>`}
+              ${file}
+              <p class="hint">
+                In your library it is one click away inside Hydracast. Or import the file: open
+                <b>Scenes &amp; sources</b> and press the down arrow at the top of <b>Scenes</b>.
+              </p>`
     : owned
-      ? html`<p><span class="status approved">${mine ? 'Your pack' : 'In your library'}</span></p>
+      ? html`<div class="owned">${icon('check', 16)} ${mine ? 'Your pack' : 'In your library'}</div>
           <p class="hint">
-            Open Hydracast, sign in under <b>Account</b>, and add it from <b>Library</b>. It works on up
-            to ${MAX_DEVICES} of your PCs, and offline for ${LICENCE_DAYS} days at a time.
+            ${inApp} It works on up to ${MAX_DEVICES} of your PCs, and offline for ${LICENCE_DAYS} days at a time.
           </p>
           ${mine || viewer?.admin
             ? html`<a class="hint" href="/packs/${pack.id}/download"><u>Download the original file</u></a>`
@@ -275,12 +378,26 @@ async function packPage(env: Env, pack: PackRow, viewer: Viewer | null, notice?:
         : !salesOpen(env)
           ? html`<p class="hint">${price} - sales are not open yet.</p>`
           : html`<form method="post" action="/packs/${pack.id}/buy">
-                <button class="primary">Buy for ${price}</button>
+                <button class="primary big wide">${icon('tag', 18)} Buy for ${price}</button>
               </form>
               <p class="hint">
-                Paid through PayPal. It is added to your account and used from inside Hydracast, on up
+                Paid once through PayPal. It is added to your account and used from inside Hydracast, on up
                 to ${MAX_DEVICES} of your PCs.
               </p>`
+  const perks = [
+    html`<li><span class="ic">${icon('zap', 18)}</span><span><b>Installs in one click</b>From your library inside Hydracast - no files to unpack.</span></li>`,
+    html`<li><span class="ic">${icon('expand', 18)}</span><span><b>Fits your canvas</b>Made at ${pack.canvas_w}x${pack.canvas_h}, scaled to yours when added.</span></li>`,
+    pack.has_transition
+      ? html`<li><span class="ic">${icon('shuffle', 18)}</span><span><b>Brings its transition</b>It replaces the one you use when you add the pack.</span></li>`
+      : '',
+    html`<li><span class="ic">${icon('shield', 18)}</span><span><b>Checked before listing</b>${hosts.length ? `Opens pages from ${hosts.join(', ')}.` : 'Uses only the files inside it.'}</span></li>`
+  ]
+  const others = await env.DB.prepare(
+    `SELECT ${PACK_COLUMNS} WHERE packs.status = 'approved' AND packs.id != ?1 AND (packs.owner_id = ?2 OR packs.category = ?3)
+     ORDER BY packs.owner_id = ?2 DESC, packs.downloads DESC LIMIT 4`
+  )
+    .bind(pack.id, pack.owner_id, pack.category)
+    .all<PackRow>()
   // Muted so it may start by itself, and with controls so the sound can be turned on.
   const shown = pack.preview_video
     ? html`<video
@@ -308,48 +425,77 @@ async function packPage(env: Env, pack: PackRow, viewer: Viewer | null, notice?:
             <button>Upload video</button>
           </form>
           ${pack.preview_video
-            ? html`<form method="post" action="/packs/${pack.id}/video" enctype="multipart/form-data" style="margin-top:10px">
+            ? html`<form class="gap-top" method="post" action="/packs/${pack.id}/video" enctype="multipart/form-data">
                 <input type="hidden" name="remove" value="1" />
                 <button class="link">Remove the video</button>
               </form>`
             : ''}
         </div>`
       : ''
+  const kind = CATEGORIES[pack.category] ?? pack.category
   const body = html`
+    <nav class="crumbs">
+      <a href="/packs">Packs</a> ${icon('right', 14)}
+      <a href="/packs?category=${pack.category}">${kind}</a> ${icon('right', 14)}
+      <span>${pack.name}</span>
+    </nav>
     <div class="detail">
-      <div>
-        ${shown}
+      <div class="main-col">
+        <div class="media">${shown}</div>
+
+        <h2>What's inside</h2>
+        <div class="inside">
+          ${scenes.map(
+            (scene) => html`<div class="piece"><span class="ic">${icon('monitor', 20)}</span><div><b>${scene}</b><small>Scene</small></div></div>`
+          )}
+          ${pack.has_transition
+            ? html`<div class="piece"><span class="ic">${icon('shuffle', 20)}</span><div><b>Scene transition</b><small>Used between every scene</small></div></div>`
+            : ''}
+          <div class="piece"><span class="ic">${icon('layers', 20)}</span><div><b>${pack.files} file${pack.files === 1 ? '' : 's'}</b><small>Images, video and sound, kept with the pack</small></div></div>
+        </div>
+
         <h2>About this pack</h2>
         <p class="desc">${pack.description || 'The creator has not written a description.'}</p>
+        ${pack.tags
+          ? html`<div class="toolbar gap-top">
+              ${pack.tags
+                .split(',')
+                .map((t) => t.trim())
+                .filter(Boolean)
+                .map((t) => html`<a class="chip" href="/packs?q=${encodeURIComponent(t)}">${icon('tag', 13)} ${t}</a>`)}
+            </div>`
+          : ''}
       </div>
-      <div>
-        <div class="box">
+
+      <aside class="side">
+        <div class="buy">
+          <div class="tags">
+            ${paid ? html`<span class="tag paid">${price}</span>` : html`<span class="tag free">Free</span>`}
+            <span class="tag kind">${icon(CATEGORY_ICONS[pack.category] ?? 'grid', 13)} ${kind}</span>
+            ${pack.preview_video ? html`<span class="tag kind">${icon('play', 12)} Video preview</span>` : ''}
+            ${pack.status !== 'approved' ? html`<span class="status ${pack.status}">${pack.status}</span>` : ''}
+          </div>
           <h1>${pack.name}</h1>
-          <p class="sub">
-            by <a href="/u/${pack.owner_id}"><u>${pack.owner_name}</u></a>
-            ${pack.status !== 'approved' ? html` <span class="status ${pack.status}">${pack.status}</span>` : ''}
-          </p>
+          <a class="creator" href="/u/${pack.owner_id}">
+            ${pack.owner_avatar ? html`<img class="avatar" src="${pack.owner_avatar}" alt="" />` : html`<span class="initial">${pack.owner_name.slice(0, 1).toUpperCase()}</span>`}
+            <span>by <b>${pack.owner_name}</b></span>
+          </a>
           ${pack.status === 'rejected' && pack.reason ? html`<p class="hint">Reviewer's note: ${pack.reason}</p>` : ''}
-          ${get}
+          <div class="actions">${get}</div>
+          <ul class="perks">${perks}</ul>
+        </div>
+        <div class="stats">
+          <div><b>${count(pack.downloads)}</b><span>Downloads</span></div>
+          <div><b>${scenes.length}</b><span>Scene${scenes.length === 1 ? '' : 's'}</span></div>
+          <div><b>${megabytes(pack.bytes)}</b><span>Size</span></div>
         </div>
         <div class="box">
           <dl class="facts">
-            <dt>Price</dt>
-            <dd>${paid ? price : 'Free'}</dd>
-            <dt>Kind</dt>
-            <dd>${CATEGORIES[pack.category] ?? pack.category}</dd>
-            <dt>Scenes</dt>
-            <dd>${scenes.join(', ')}</dd>
             <dt>Made for</dt>
-            <dd>${pack.canvas_w}x${pack.canvas_h} - scaled to your canvas on install</dd>
-            <dt>Files inside</dt>
-            <dd>${pack.files}${pack.has_transition ? ' - includes a scene transition' : ''}</dd>
+            <dd>${pack.canvas_w}x${pack.canvas_h}</dd>
             ${hosts.length ? html`<dt>Opens pages from</dt><dd>${hosts.join(', ')}</dd>` : ''}
-            ${pack.tags ? html`<dt>Tags</dt><dd>${pack.tags}</dd>` : ''}
             <dt>Published</dt>
             <dd>${day(pack.created_at)}</dd>
-            <dt>Downloads</dt>
-            <dd>${pack.downloads}</dd>
           </dl>
         </div>
         ${editVideo}
@@ -360,10 +506,43 @@ async function packPage(env: Env, pack: PackRow, viewer: Viewer | null, notice?:
               </form>
             </div>`
           : ''}
-      </div>
+      </aside>
     </div>
+
+    ${others.results.length
+      ? html`<div class="shelf">
+            <h2>${icon('sparkles', 20)} ${others.results.some((p) => p.owner_id === pack.owner_id) ? `More from ${pack.owner_name}` : `More ${kind.toLowerCase()}`}</h2>
+            <a class="more" href="/packs?category=${pack.category}">See all ${icon('arrow', 14)}</a>
+          </div>
+          <div class="grid">${others.results.map(card)}</div>`
+      : ''}
   `
-  return respond(page(pack.name, viewer, body, notice ? { text: notice, bad } : undefined), bad ? 400 : 200)
+  return respond(
+    page(pack.name, viewer, body, notice ? { text: notice, bad } : undefined, {
+      description: `${pack.name} - ${paid ? price : 'free'} ${kind.toLowerCase()} pack for Hydracast by ${pack.owner_name}. ${pack.description}`.slice(0, 300)
+    }),
+    bad ? 400 : 200
+  )
+}
+
+/** Whether a free pack has been added to an account's library from the site. */
+async function inLibrary(env: Env, userId: string, packId: string): Promise<boolean> {
+  return !!(await env.DB.prepare('SELECT 1 FROM saved_packs WHERE user_id = ? AND pack_id = ?').bind(userId, packId).first())
+}
+
+/** Puts a free, listed pack in the viewer's library, or takes it out. */
+async function saveToLibrary(env: Env, viewer: Viewer, id: string, keep: boolean): Promise<Response> {
+  const pack = await getPack(env, id)
+  if (!pack || pack.status !== 'approved') return notFound(viewer)
+  if (pack.price_cents) return redirect(`/packs/${id}`)
+  if (keep) {
+    await env.DB.prepare('INSERT OR IGNORE INTO saved_packs (user_id, pack_id, added_at) VALUES (?, ?, ?)')
+      .bind(viewer.id, id, Date.now())
+      .run()
+    return packPage(env, pack, viewer, `${pack.name} is in your library. Open Hydracast and add it from Account - Library.`)
+  }
+  await env.DB.prepare('DELETE FROM saved_packs WHERE user_id = ? AND pack_id = ?').bind(viewer.id, id).run()
+  return packPage(env, pack, viewer, `${pack.name} was taken out of your library. Scenes you already made from it stay.`)
 }
 
 async function profile(env: Env, viewer: Viewer | null, id: string): Promise<Response> {
@@ -376,9 +555,18 @@ async function profile(env: Env, viewer: Viewer | null, id: string): Promise<Res
   )
     .bind(id)
     .all<PackRow>()
+  const downloads = results.reduce((sum, p) => sum + p.downloads, 0)
   const body = html`
-    <h1>${user.avatar ? html`<img class="avatar" src="${user.avatar}" alt="" /> ` : ''}${user.name}</h1>
-    <p class="sub">Publishing since ${day(user.created_at)} - ${results.length} pack${results.length === 1 ? '' : 's'}</p>
+    <div class="profile">
+      ${user.avatar ? html`<img class="avatar" src="${user.avatar}" alt="" />` : html`<span class="initial">${user.name.slice(0, 1).toUpperCase()}</span>`}
+      <div>
+        <h1>${user.name}</h1>
+        <p class="sub">
+          Creator since ${day(user.created_at)} - ${results.length} pack${results.length === 1 ? '' : 's'} -
+          ${count(downloads)} download${downloads === 1 ? '' : 's'}
+        </p>
+      </div>
+    </div>
     ${results.length
       ? html`<div class="grid">${results.map(card)}</div>`
       : html`<div class="empty">Nothing published yet.</div>`}
@@ -403,14 +591,14 @@ function signInPage(env: Env, viewer: Viewer | null, error = '', next = '/'): Re
       : ''}
     <div class="split">
       <form class="stack box" method="post" action="/signin">
-        <h2 style="margin:0">With an email and password</h2>
+        <h2 class="flush">With an email and password</h2>
         <input type="hidden" name="next" value="${next}" />
         <label>Email <input name="email" type="email" required autocomplete="email" /></label>
         <label>Password <input name="password" type="password" required autocomplete="current-password" /></label>
         <button class="primary">Sign in</button>
       </form>
       <form class="stack box" method="post" action="/signup">
-        <h2 style="margin:0">New here? Make an account</h2>
+        <h2 class="flush">New here? Make an account</h2>
         <input type="hidden" name="next" value="${next}" />
         <label>Name shown on your packs <input name="name" required maxlength="40" autocomplete="nickname" /></label>
         <label>Email <input name="email" type="email" required autocomplete="email" /></label>
@@ -524,10 +712,10 @@ async function accountPage(env: Env, viewer: Viewer, notice = '', bad = false): 
           )}
         </p>
         ${offered.map((name) => html`<a class="btn" href="/auth/${name}?next=/account">Attach ${PROVIDERS[name].label}</a> `)}
-        <form method="post" action="/signout" style="margin-top:14px"><button>Sign out</button></form>
+        <form class="gap-top" method="post" action="/signout"><button>Sign out</button></form>
       </div>
     </div>
-    <div class="split" style="margin-top:24px">
+    <div class="split">
       <form class="stack box" method="post" action="/account/paypal">
         <b>Getting paid</b>
         <label
@@ -547,9 +735,9 @@ async function accountPage(env: Env, viewer: Viewer, notice = '', bad = false): 
         <p class="hint">Purchased packs work on up to ${MAX_DEVICES} PCs. Sign one out to free its place.</p>
         ${devices.length
           ? devices.map(
-              (device) => html`<form method="post" action="/account/devices" style="display:flex;gap:10px;align-items:center;margin-top:8px">
+              (device) => html`<form class="device" method="post" action="/account/devices">
                 <input type="hidden" name="device" value="${device.device_id}" />
-                <span style="flex:1">${device.device_name} <span class="hint">- last seen ${day(device.last_seen)}</span></span>
+                <span class="grow">${device.device_name} <span class="hint">- last seen ${day(device.last_seen)}</span></span>
                 <button class="danger">Sign out</button>
               </form>`
             )
@@ -862,7 +1050,10 @@ async function removePack(env: Env, viewer: Viewer, id: string): Promise<Respons
     await env.DB.prepare("UPDATE packs SET status = 'withdrawn' WHERE id = ?").bind(id).run()
     done = 'taken off sale; those who bought it keep it'
   } else {
-    await env.DB.prepare('DELETE FROM packs WHERE id = ?').bind(id).run()
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM saved_packs WHERE pack_id = ?').bind(id),
+      env.DB.prepare('DELETE FROM packs WHERE id = ?').bind(id)
+    ])
     await env.PACKS.delete([fileKey(id), previewKey(id), videoKey(id)])
   }
   const said = `${pack.name} was ${done}.`
@@ -988,44 +1179,112 @@ async function apiPacks(request: Request, env: Env): Promise<Response> {
 /* -------------------------------------------------------------- landing ---*/
 
 async function landing(env: Env, viewer: Viewer | null): Promise<Response> {
-  const { results } = await env.DB.prepare(
-    `SELECT ${PACK_COLUMNS} WHERE packs.status = 'approved' ORDER BY packs.downloads DESC, packs.created_at DESC LIMIT 4`
+  const { results: popular } = await env.DB.prepare(
+    `SELECT ${PACK_COLUMNS} WHERE packs.status = 'approved' ORDER BY packs.downloads DESC, packs.created_at DESC LIMIT 8`
   ).all<PackRow>()
+  const { results: newest } = await env.DB.prepare(
+    `SELECT ${PACK_COLUMNS} WHERE packs.status = 'approved' ORDER BY packs.created_at DESC LIMIT 12`
+  ).all<PackRow>()
+  // Only what the popular shelf is not already showing.
+  const fresh = newest.filter((p) => !popular.some((q) => q.id === p.id)).slice(0, 4)
+  const counts = await categoryCounts(env)
+  const [w1, w2, w3] = popular
+  const shot = (pack: PackRow | undefined, cls: string): Safe | string =>
+    pack
+      ? html`<a class="win ${cls}" href="/packs/${pack.id}" title="${pack.name}"><div class="bar"><i></i><i></i><i></i></div><img src="/packs/${pack.id}/preview" alt="" /></a>`
+      : ''
   const body = html`
     <section class="hero">
-      <h1>One stream in. <span>Every platform out.</span></h1>
-      <p>
-        Hydracast builds your stream from scenes and sources and sends it to Twitch, YouTube, Kick and
-        more at once - with chat, alerts and viewer counts from all of them in one window.
-      </p>
-      <div class="actions">
-        <a class="btn primary" href="/download">Download for Windows</a>
-        ${viewer
-          ? html`<a class="btn" href="/library">Your library</a>`
-          : html`<a class="btn" href="/signin">Create your account</a>`}
+      <div>
+        <span class="eyebrow"><b>Free</b> Multistreaming studio for Windows</span>
+        <h1>One stream in. <span>Every platform out.</span></h1>
+        <p class="lead">
+          Build your stream from scenes and sources, and send it to Twitch, YouTube, Kick and more at once -
+          with chat, alerts and viewer counts from all of them in one window.
+        </p>
+        <div class="ctas">
+          <a class="btn primary big" href="/download">${icon('download', 18)} Download for Windows</a>
+          ${viewer
+            ? html`<a class="btn big" href="/library">${icon('library', 18)} Your library</a>`
+            : html`<a class="btn big" href="/signin">${icon('user', 18)} Create your account</a>`}
+        </div>
+        <p class="fine">
+          Windows 10 and 11. <a href="/download/portable">Or get the portable version</a> - one file that runs without installing.
+        </p>
       </div>
-      <p><a class="hint" href="/download/portable"><u>Or get the portable version</u></a> - one file that runs without installing.</p>
+      <div class="stage">
+        <span class="live">LIVE</span>
+        ${w1 ? html`${shot(w1, 'w1')}${shot(w2, 'w2')}${shot(w3, 'w3')}` : html`<div class="logo"><img src="/icon-192.png" alt="" /></div>`}
+      </div>
     </section>
 
-    <div class="features">
-      <div class="box"><b>A studio built in</b><span>Scenes, sources, a mixer, transitions and alert boxes. No other software needed.</span></div>
-      <div class="box"><b>Everywhere at once</b><span>One encode, relayed to every destination, each at its own bitrate.</span></div>
-      <div class="box"><b>Packs from creators</b><span>Overlays, alerts and whole themes, added to your scenes in one click.</span></div>
-      <div class="box"><b>Yours on every PC</b><span>Your scenes and what you have bought follow your account.</span></div>
+    <div class="platforms">
+      <span class="label">Go live on</span>
+      <span class="p twitch">Twitch</span>
+      <span class="p youtube">YouTube</span>
+      <span class="p kick">Kick</span>
+      <span class="p facebook">Facebook</span>
+      <span class="p trovo">Trovo</span>
+      <span class="p tiktok">TikTok</span>
+      <span class="p rtmp">Any RTMP server</span>
     </div>
 
-    <h2>Getting set up</h2>
+    ${popular.length
+      ? html`<div class="shelf">
+            <h2>${icon('trending', 20)} Popular packs</h2>
+            <a class="more" href="/packs?sort=popular">See all ${icon('arrow', 14)}</a>
+          </div>
+          <div class="grid">${popular.map(card)}</div>`
+      : ''}
+
+    <div class="shelf">
+      <h2>${icon('grid', 20)} Find packs by kind</h2>
+      <a class="more" href="/packs">Browse everything ${icon('arrow', 14)}</a>
+    </div>
+    <div class="tiles">
+      ${Object.entries(CATEGORIES).map(
+        ([id, label]) => html`<a class="tile ${id}" href="/packs?category=${id}">
+          <span class="ic">${icon(CATEGORY_ICONS[id], 22)}</span>
+          <b>${label}</b>
+          <span>${counts[id] ? `${counts[id]} pack${counts[id] === 1 ? '' : 's'} - ` : ''}${CATEGORY_BLURBS[id]}</span>
+        </a>`
+      )}
+    </div>
+
+    ${fresh.length
+      ? html`<div class="shelf">
+            <h2>${icon('clock', 20)} Just added</h2>
+            <a class="more" href="/packs">See all ${icon('arrow', 14)}</a>
+          </div>
+          <div class="grid">${fresh.map(card)}</div>`
+      : ''}
+
+    <div class="shelf"><h2>${icon('zap', 20)} Everything in one window</h2></div>
+    <div class="features">
+      <div class="feature"><span class="ic">${icon('monitor', 22)}</span><b>A studio built in</b><span>Scenes, sources, a mixer, transitions and alert boxes. No other software needed.</span></div>
+      <div class="feature"><span class="ic">${icon('broadcast', 22)}</span><b>Everywhere at once</b><span>One encode, relayed to every destination, each at its own bitrate.</span></div>
+      <div class="feature"><span class="ic">${icon('layers', 22)}</span><b>Packs from creators</b><span>Overlays, alerts and whole themes, added to your scenes in one click.</span></div>
+      <div class="feature"><span class="ic">${icon('cloud', 22)}</span><b>Yours on every PC</b><span>Your scenes and your library follow your account.</span></div>
+    </div>
+
+    <div class="shelf"><h2>${icon('check', 20)} Getting set up</h2></div>
     <ol class="steps">
-      <li><a href="/download"><u>Download Hydracast</u></a> and install it.</li>
-      <li><a href="/signin"><u>Create an account</u></a> here - with Twitch, Google, Kick or an email address.</li>
+      <li><a href="/download">Download Hydracast</a> and install it.</li>
+      <li><a href="/signin">Create an account</a> here - with Twitch, Google, Kick or an email address.</li>
       <li>In Hydracast, open <b>Account</b> and press <b>Sign in</b>. It shows a code; confirm it in your browser.</li>
-      <li>Your scenes are backed up to your account, and anything you buy appears under <b>Library</b>.</li>
+      <li>Add packs to your library here, then press <b>Add to my scenes</b> in Hydracast. Your scenes are backed up too.</li>
     </ol>
 
-    ${results.length
-      ? html`<h2>Popular packs <a class="hint" href="/packs"><u>See all</u></a></h2>
-          <div class="grid">${results.map(card)}</div>`
-      : ''}
+    <section class="cta">
+      <div>
+        <h2>Make overlays or alerts?</h2>
+        <p>
+          Publish them here for every Hydracast streamer to find.
+          ${salesOpen(env) ? `Share them free, or sell them - you keep what is left after PayPal's fee and a ${env.COMMISSION_PERCENT || '10'}% commission.` : 'Packs are free to publish and free to share.'}
+        </p>
+      </div>
+      <a class="btn primary big" href="/upload">${icon('upload', 18)} Publish a pack</a>
+    </section>
   `
   return respond(page('Multistream studio', viewer, body))
 }
@@ -1061,15 +1320,25 @@ async function libraryPage(env: Env, viewer: Viewer, bought: string | null): Pro
   )
     .bind(viewer.id)
     .all<PackRow>()
+  const { results: kept } = await env.DB.prepare(
+    `SELECT ${PACK_COLUMNS} JOIN saved_packs ON saved_packs.pack_id = packs.id
+     WHERE saved_packs.user_id = ? AND packs.status = 'approved' ORDER BY saved_packs.added_at DESC`
+  )
+    .bind(viewer.id)
+    .all<PackRow>()
+  const all = [...results, ...kept]
   const body = html`
-    <h1>Your library</h1>
-    <p class="sub">
-      What you have bought. Each pack is tied to your account: open Hydracast, sign in under
-      <b>Account</b>, and add it from <b>Library</b>. Receipts are under <a href="/orders"><u>Orders</u></a>.
-    </p>
-    ${results.length
-      ? html`<div class="grid">${results.map(card)}</div>`
-      : html`<div class="empty">Nothing bought yet. <a href="/packs"><u>Browse packs</u></a>.</div>`}
+    <section class="banner">
+      <h1>Your library</h1>
+      <p>
+        Packs you have added or bought. Open Hydracast, sign in under <b>Account</b>, and press
+        <b>Add to my scenes</b> next to any of them. Receipts are under <a href="/orders"><u>Orders</u></a>.
+      </p>
+      <div class="count"><b>${all.length}</b>${all.length === 1 ? 'pack' : 'packs'}</div>
+    </section>
+    ${all.length
+      ? html`<div class="grid">${all.map(card)}</div>`
+      : html`<div class="empty">Nothing here yet. <a href="/packs"><u>Browse packs</u></a> and press <b>Add to library</b> on any you like.</div>`}
   `
   const just = bought ? results.find((p) => p.id === bought) : undefined
   return respond(page('Library', viewer, body, just ? { text: `${just.name} is yours. It is waiting in Hydracast under Library.` } : undefined))
@@ -1246,7 +1515,7 @@ async function orderPage(env: Env, viewer: Viewer, id: string): Promise<Response
   if (!order || !(buyer || seller || viewer.admin)) return notFound(viewer)
   const currency = currencyOf(env)
   const body = html`
-    <div class="box" style="max-width:640px">
+    <div class="box narrow">
       <h1>${buyer ? 'Receipt' : 'Sale'} ${orderNumber(order.id)}</h1>
       <p class="sub">${order.status === 'refunded' ? 'Refunded' : 'Paid'} - ${order.paid_at ? new Date(order.paid_at).toISOString().replace('T', ' ').slice(0, 16) + ' UTC' : ''}</p>
       <dl class="facts">
@@ -1274,7 +1543,7 @@ async function orderPage(env: Env, viewer: Viewer, id: string): Promise<Response
               <tr><td>Paid out to the seller</td><td class="n">${order.payout_id ? 'yes' : 'not yet'}</td></tr>
             </table>`
         : ''}
-      <p class="hint" style="margin-top:16px">
+      <p class="hint gap-top">
         Use your browser's Print to keep a copy. <a href="/orders"><u>All orders</u></a>
       </p>
     </div>
@@ -1387,7 +1656,7 @@ async function linkPage(env: Env, viewer: Viewer, code: string, error = ''): Pro
           <b>${viewer.name}</b>. Only continue if that is you and the code matches what it shows.
         </p>
         <p class="code">${link.code}</p>
-        <form class="stack" method="post" action="/link" style="margin-top:22px">
+        <form class="stack gap-top" method="post" action="/link">
           <input type="hidden" name="code" value="${link.code}" />
           <button class="primary">Yes, sign it in</button>
           <a class="btn" href="/account">No, cancel</a>
@@ -1442,6 +1711,10 @@ export default {
     const path = url.pathname.replace(/\/+$/, '') || '/'
     const method = request.method
 
+    const iconFile = ICON_FILES[path]
+    if (iconFile && method === 'GET') {
+      return new Response(iconFile.body, { headers: { 'content-type': iconFile.type, 'cache-control': 'public, max-age=604800' } })
+    }
     if (path === '/style.css') {
       return new Response(STYLE, { headers: { 'content-type': 'text/css; charset=utf-8', 'cache-control': 'public, max-age=3600' } })
     }
@@ -1525,6 +1798,8 @@ export default {
         return accountPage(env, viewer, 'That PC was signed out.')
       }
       if (path === '/link') return confirmLink(request, env, viewer)
+      const keep = /^\/packs\/([0-9a-f-]{36})\/(save|unsave)$/.exec(path)
+      if (keep) return saveToLibrary(env, viewer, keep[1], keep[2] === 'save')
       const buy = /^\/packs\/([0-9a-f-]{36})\/buy$/.exec(path)
       if (buy) return startPurchase(request, env, viewer, buy[1])
       const pay = /^\/admin\/payouts\/([0-9a-f-]{36})$/.exec(path)
