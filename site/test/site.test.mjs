@@ -35,49 +35,16 @@ const providers = async (request) => {
   }
   if (url.host === 'openidconnect.googleapis.com') return json({ sub: who, name: `Google ${who}`, picture: 'javascript:alert(1)' })
   if (url.host === 'api.kick.com') return json({ data: [{ user_id: 77, name: 'Kick <b>seven</b>', profile_picture: '' }] })
-  if (url.host === 'mail.test') {
-    outbox.push(JSON.parse(await request.text()))
-    return json({})
-  }
   return json({}, 404)
 }
 
-/** Everything the site has emailed, oldest first. */
-const outbox = []
-/** The next mail sent, waiting a little for it: the site sends after it has answered. */
-const nextMail = async (wait = 3000) => {
-  const until = Date.now() + wait
-  while (!outbox.length && Date.now() < until) await new Promise((r) => setTimeout(r, 25))
-  return outbox.shift()
-}
-
-/** Cloudflare Email Service as far as the Worker can tell: what it sends goes to `outbox`. */
-const MAILER = `export default (env) => ({
-  async send(message) {
-    await env.OUTBOX.fetch('https://mail.test/send', { method: 'POST', body: JSON.stringify(message) })
-    return { messageId: 'test' }
-  }
-})`
-
-const options = (bindings, mail = true) => ({
-  workers: [
-    {
-      name: 'site',
-      modules: true,
-      scriptPath: path.join(here, '.worker.mjs'),
-      compatibilityDate: '2025-09-01',
-      d1Databases: ['DB'],
-      r2Buckets: ['PACKS'],
-      bindings,
-      outboundService: providers,
-      ...(mail ? { wrappedBindings: { EMAIL: 'mailer' } } : {})
-    },
-    { name: 'mailer', modules: true, script: MAILER, serviceBindings: { OUTBOX: providers } }
-  ]
-})
-
-const mf = new Miniflare(
-  options({
+const mf = new Miniflare({
+  modules: true,
+  scriptPath: path.join(here, '.worker.mjs'),
+  compatibilityDate: '2025-09-01',
+  d1Databases: ['DB'],
+  r2Buckets: ['PACKS'],
+  bindings: {
     ADMIN_USER_IDS: '',
     MAX_PACK_MB: '1',
     TWITCH_CLIENT_ID: 'tw',
@@ -86,11 +53,12 @@ const mf = new Miniflare(
     GOOGLE_CLIENT_SECRET: 'secret',
     KICK_CLIENT_ID: 'ki',
     KICK_CLIENT_SECRET: 'secret'
-  })
-)
+  },
+  outboundService: providers
+})
 
 let db = await mf.getD1Database('DB')
-const schema = ['0001_init.sql', '0002_shop.sql', '0003_preview_video.sql', '0004_password_resets.sql'].map((f) => fs.readFileSync(path.join(here, '..', 'migrations', f), 'utf-8')).join(';')
+const schema = ['0001_init.sql', '0002_shop.sql', '0003_preview_video.sql'].map((f) => fs.readFileSync(path.join(here, '..', 'migrations', f), 'utf-8')).join(';')
 for (const statement of schema.replace(/--.*$/gm, '').split(';').map((s) => s.trim()).filter(Boolean)) {
   await db.prepare(statement).run()
 }
@@ -217,48 +185,6 @@ try {
   check('the right password signs in', (await back.post('/signin', { email: 'ada@example.com', password: 'correct horse battery' })).status === 303 && back.jar.has('hc_session'))
   check('a sign-in cannot be used to bounce to another site', (await browser().post('/signin', { email: 'ada@example.com', password: 'correct horse battery', next: '//evil.example' })).headers.get('location') === '/')
 
-  // ---- forgotten passwords ---------------------------------------------------
-  check('the sign-in page offers a reset', (await (await browser().get('/signin')).text()).includes('href="/forgot"'))
-  const forgetful = browser()
-  const asked = await forgetful.post('/forgot', { email: ' ADA@example.com ' })
-  const mail = await nextMail()
-  check('asking sends a link to the address', (await asked.text()).includes('is on its way') && mail?.to === 'ada@example.com')
-  const link = /https:\/\/packs\.test\/reset\?token=([\w-]+)/.exec(mail?.text ?? '')
-  const resetToken = link?.[1] ?? ''
-  check('from the site, in text and html', mail?.from?.email === 'no-reply@packs.test' && !!link && mail.html.includes(link[0]))
-  check('naming the account, escaped in the html', mail?.html.includes('Ada iL/i') && !mail.html.includes('<i>'))
-  const unknownAsk = await (await browser().post('/forgot', { email: 'nobody@example.com' })).text()
-  check('an unknown address gets the same answer, and no mail', unknownAsk.includes('is on its way') && (await nextMail(300)) === undefined)
-  check('only a hash of the link is kept', (await db.prepare('SELECT token_hash FROM password_resets').first()).token_hash !== resetToken)
-  check('a made-up link does not open the form', (await forgetful.get('/reset?token=made-up')).status === 400)
-  const resetForm = await forgetful.get(`/reset?token=${resetToken}`)
-  check('the real one does', resetForm.status === 200 && (await resetForm.text()).includes(`value="${resetToken}"`))
-  check('a short new password is refused', (await forgetful.post('/reset', { token: resetToken, password: 'short' })).status === 400)
-  const saved = await forgetful.post('/reset', { token: resetToken, password: 'a brand new password' })
-  check('the new password is saved and signs you in', saved.status === 303 && saved.headers.get('location') === '/account?reset=1' && forgetful.jar.has('hc_session'))
-  check('saying so', (await (await forgetful.get('/account?reset=1')).text()).includes('Your new password is saved'))
-  check('every other session is ended', (await back.get('/account')).status === 303 && (await ada.get('/account')).status === 303)
-  check('the old password stops working', (await browser().post('/signin', { email: 'ada@example.com', password: 'correct horse battery' })).status === 400)
-  check('a link works only once', (await browser().post('/reset', { token: resetToken, password: 'yet another password' })).status === 400)
-  await ada.post('/signin', { email: 'ada@example.com', password: 'a brand new password' })
-  check('and the new password signs in', (await ada.get('/account')).status === 200)
-
-  await browser().post('/forgot', { email: 'ada@example.com' })
-  const first = /token=([\w-]+)/.exec((await nextMail())?.text ?? '')?.[1]
-  await browser().post('/forgot', { email: 'ada@example.com' })
-  const second = /token=([\w-]+)/.exec((await nextMail())?.text ?? '')?.[1]
-  check('asking again replaces the last link', (await browser().get(`/reset?token=${first}`)).status === 400 && (await browser().get(`/reset?token=${second}`)).status === 200)
-  await db.prepare('UPDATE password_resets SET expires_at = ?').bind(Date.now() - 1).run()
-  check('a link runs out after an hour', (await browser().post('/reset', { token: second, password: 'a late new password' })).status === 400)
-  let refused = null
-  for (let i = 0; i < 6 && !refused; i++) {
-    const res = await browser().post('/forgot', { email: 'ada@example.com' })
-    if (res.status === 429) refused = res
-  }
-  check('asking over and over is cut off', refused && (await refused.text()).includes('Too many attempts'))
-  outbox.length = 0
-  await db.prepare('DELETE FROM login_attempts').run()
-
   // ---- forms from elsewhere --------------------------------------------------
   check('a form posted from another site is refused', (await ada.post('/account', { name: 'Hacked' }, { origin: 'https://evil.example' })).status === 403)
   check('and one that does not say where it came from', (await ada.post('/account', { name: 'Hacked' }, { origin: null })).status === 403)
@@ -334,12 +260,16 @@ try {
   check('nor delete someone else\'s', (await tess.post(`${packPath}/delete`, {})).status === 403)
   check('and it is still pending', (await db.prepare('SELECT status FROM packs').first()).status === 'pending')
 
-  // From here the site has no mail service.
-  await mf.setOptions(options({ ADMIN_USER_IDS: ` ${tessId} `, MAX_PACK_MB: '1', TWITCH_CLIENT_ID: 'tw', TWITCH_CLIENT_SECRET: 'secret' }, false))
+  await mf.setOptions({
+    modules: true,
+    scriptPath: path.join(here, '.worker.mjs'),
+    compatibilityDate: '2025-09-01',
+    d1Databases: ['DB'],
+    r2Buckets: ['PACKS'],
+    bindings: { ADMIN_USER_IDS: ` ${tessId} `, MAX_PACK_MB: '1', TWITCH_CLIENT_ID: 'tw', TWITCH_CLIENT_SECRET: 'secret' },
+    outboundService: providers
+  })
   db = await mf.getD1Database('DB')
-  check('without mail, the sign-in page offers no reset', !(await (await visitor.get('/signin')).text()).includes('href="/forgot"'))
-  const noMail = await visitor.post('/forgot', { email: 'ada@example.com' })
-  check('and asking for one says it is not set up, sending nothing', (await noMail.text()).includes('not set up on this site yet') && (await nextMail(300)) === undefined)
   const queue = await (await tess.get('/admin')).text()
   check('a reviewer sees the queue, with what the pack opens', queue.includes('widgets.example.com') && queue.includes('Download to inspect'))
   check('a reviewer can download a pending pack', (await tess.get(`${packPath}/download`)).status === 200)
