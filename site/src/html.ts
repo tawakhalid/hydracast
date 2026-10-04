@@ -406,6 +406,7 @@ form.stack { display: grid; gap: 14px; max-width: 560px; align-content: start; }
 .legal nav a { padding: 8px 12px; border-radius: 10px; color: var(--dim); font-weight: 600; font-size: 14px; }
 .legal nav a.on, .legal nav a:hover { color: var(--text); background: var(--panel); }
 .legal article { max-width: 780px; color: var(--dim); font-size: 15px; }
+.legal article h1 { color: var(--text); }
 .legal article h2 { color: var(--text); font-size: 18px; margin: 30px 0 10px; }
 .legal article p, .legal article li { line-height: 1.7; }
 .legal article b { color: var(--text); }
