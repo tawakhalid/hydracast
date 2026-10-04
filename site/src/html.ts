@@ -395,7 +395,11 @@ form.stack { display: grid; gap: 14px; max-width: 560px; align-content: start; }
 .art .pic img { max-width: 100%; max-height: 100%; object-fit: contain; }
 .art.small .pic img { width: 56px; height: 56px; image-rendering: auto; }
 .art .cap { padding: 8px 10px; font-size: 12px; color: var(--faint); }
-.art .cap b { display: block; color: var(--text); font-size: 13px; }
+.art .cap b { display: block; color: var(--text); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+h3.group { display: flex; align-items: center; gap: 8px; margin: 22px 0 10px; font-size: 15px; }
+h3.group span { color: var(--faint); font-size: 12px; font-weight: 700; padding: 1px 8px; border-radius: 10px; background: rgba(255,255,255,.06); }
+.gallery.tight { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); }
+.gallery.tight .art .pic { aspect-ratio: 1; }
 .kindpick { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
 .kindpick label { display: flex; align-items: center; gap: 8px; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--stroke); background: rgba(255,255,255,.02); color: var(--text); font-weight: 600; cursor: pointer; }
 .kindpick input { width: auto; accent-color: var(--accent); }

@@ -381,6 +381,34 @@ const getPack = (env: Env, id: string): Promise<PackRow | null> =>
 const maySee = (pack: PackRow, viewer: Viewer | null): boolean =>
   pack.status === 'approved' || (!!viewer && (viewer.admin || viewer.id === pack.owner_id))
 
+/**
+ * Channel graphics by what they are for, with the sizes of one design - an
+ * emote at 112, 56 and 28 - shown once, at its largest.
+ */
+function groupArt(art: Graphic[]): [string, { shown: Graphic; sizes: string[]; label: string }[]][] {
+  // Banners of every kind, and the profile picture, are one family.
+  const family = (use: string): string => (/banner|profile picture/i.test(use) ? 'Banner' : use)
+  const groups = new Map<string, Map<string, Graphic[]>>()
+  for (const g of art) {
+    const stem = g.name.replace(/[-_ ]?\d+(x\d+)?(\.\w+)$/, '$2').toLowerCase()
+    const byStem = groups.get(family(g.use)) ?? new Map<string, Graphic[]>()
+    byStem.set(stem, [...(byStem.get(stem) ?? []), g])
+    groups.set(family(g.use), byStem)
+  }
+  return [...groups].map(([name, byStem]) => [
+    name,
+    [...byStem.values()].map((same) => {
+      const sorted = [...same].sort((a, b) => b.width * b.height - a.width * a.height)
+      const shown = sorted[0]
+      return {
+        shown,
+        sizes: sorted.map((g) => `${g.width}x${g.height}`),
+        label: name === 'Banner' ? shown.use : shown.name.replace(/(-\d+)?\.\w+$/, '')
+      }
+    })
+  ])
+}
+
 /** Whether someone may look at a product's channel graphics one by one, or take them all. */
 const mayHaveArt = (pack: PackRow, viewer: Viewer | null, owned: boolean): boolean =>
   maySee(pack, viewer) && (pack.price_cents === 0 || owned || !!viewer?.admin)
@@ -509,9 +537,6 @@ async function packPage(env: Env, pack: PackRow, viewer: Viewer | null, notice?:
         </div>`
       : ''
   const kind = CATEGORIES[kinds[0]] ?? kinds[0]
-  // The channel graphics, counted by what they are for.
-  const uses = new Map<string, number>()
-  for (const g of art) uses.set(g.use, (uses.get(g.use) ?? 0) + 1)
   const useIcon = (use: string): IconName =>
     /emote|badge/i.test(use) ? 'smile' : /banner/i.test(use) ? 'image' : /panel/i.test(use) ? 'panel' : 'sticker'
   const body = html`
@@ -534,23 +559,27 @@ async function packPage(env: Env, pack: PackRow, viewer: Viewer | null, notice?:
           ${hasPack && pack.has_transition
             ? html`<div class="piece"><span class="ic">${icon('shuffle', 20)}</span><div><b>Scene transition</b><small>Used between every scene</small></div></div>`
             : ''}
-          ${[...uses].map(
-            ([use, n]) =>
-              html`<div class="piece"><span class="ic">${icon(useIcon(use), 20)}</span><div><b>${n} ${use}${n === 1 || /s$/.test(use) ? '' : 's'}</b><small>For your channel page</small></div></div>`
-          )}
+          ${groupArt(art).map(([use, items]) => {
+            const sizes = Math.max(...items.map((i) => i.sizes.length))
+            const what = use === 'Banner' ? items.map((i) => i.label.replace(/ banner$/i, '')).join(', ') : ''
+            return html`<div class="piece"><span class="ic">${icon(useIcon(use), 20)}</span><div><b>${items.length} ${use}${items.length === 1 || /s$/.test(use) ? '' : 's'}</b><small>${what || (sizes > 1 ? `Each at ${sizes} sizes` : 'For your channel page')}</small></div></div>`
+          })}
         </div>
 
         ${art.length
           ? html`<h2>For your channel page</h2>
               ${showArt
-                ? html`<div class="gallery">
-                    ${art.map(
-                      (g) => html`<a class="art ${g.width <= 128 && g.width === g.height ? 'small' : ''}" href="/packs/${pack.id}/graphics/${g.n}" title="${g.name}">
-                        <span class="pic"><img src="/packs/${pack.id}/graphics/${g.n}" alt="${g.name}" loading="lazy" /></span>
-                        <span class="cap"><b>${g.use}</b>${g.width}x${g.height}</span>
-                      </a>`
-                    )}
-                  </div>`
+                ? groupArt(art).map(
+                    ([use, items]) => html`<h3 class="group">${use}${/s$/.test(use) ? '' : 's'} <span>${items.length}</span></h3>
+                      <div class="gallery ${/emote|badge/i.test(use) ? 'tight' : ''}">
+                        ${items.map(
+                          ({ shown: g, sizes, label }) => html`<a class="art ${g.width <= 128 && g.width === g.height ? 'small' : ''}" href="/packs/${pack.id}/graphics/${g.n}" title="${g.name}">
+                            <span class="pic"><img src="/packs/${pack.id}/graphics/${g.n}" alt="${g.name}" loading="lazy" /></span>
+                            <span class="cap"><b>${label}</b>${sizes.join(', ')}</span>
+                          </a>`
+                        )}
+                      </div>`
+                  )
                 : html`<p class="hint">The ${art.length} pictures are shown here once the pack is yours.</p>`}`
           : ''}
 
@@ -580,7 +609,7 @@ async function packPage(env: Env, pack: PackRow, viewer: Viewer | null, notice?:
             ${pack.owner_avatar ? html`<img class="avatar" src="${pack.owner_avatar}" alt="" />` : html`<span class="initial">${pack.owner_name.slice(0, 1).toUpperCase()}</span>`}
             <span>
               by <b>${pack.owner_name}</b>
-              <small>Community creator - ${made.n} pack${made.n === 1 ? '' : 's'}, ${count(made.downloads)} downloads</small>
+              <small>Community creator - ${made.n} pack${made.n === 1 ? '' : 's'}, ${count(made.downloads)} download${made.downloads === 1 ? '' : 's'}</small>
             </span>
           </a>
           ${pack.status === 'rejected' && pack.reason ? html`<p class="hint">Reviewer's note: ${pack.reason}</p>` : ''}
@@ -1480,7 +1509,7 @@ async function landing(env: Env, viewer: Viewer | null): Promise<Response> {
             ${creators.map(
               (c) => html`<a class="maker" href="/u/${c.id}">
                 ${c.avatar ? html`<img class="avatar" src="${c.avatar}" alt="" />` : html`<span class="initial">${c.name.slice(0, 1).toUpperCase()}</span>`}
-                <span><b>${c.name}</b><small>${c.packs} pack${c.packs === 1 ? '' : 's'} - ${count(c.downloads)} downloads</small></span>
+                <span><b>${c.name}</b><small>${c.packs} pack${c.packs === 1 ? '' : 's'} - ${count(c.downloads)} download${c.downloads === 1 ? '' : 's'}</small></span>
               </a>`
             )}
             <a class="maker join" href="/upload"><span class="initial">${icon('plus', 16)}</span><span><b>You?</b><small>Publish your first pack</small></span></a>
