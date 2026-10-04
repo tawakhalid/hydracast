@@ -535,6 +535,10 @@ video.shot { display: block; }
 .row .grow { flex: 1; min-width: 0; }
 .row form { display: flex; gap: 8px; align-items: center; }
 .row form input { width: 220px; }
+.screen { margin-top: 8px; font-size: 13px; }
+.screen .flags { list-style: none; margin: 0 0 6px; padding: 0; display: grid; gap: 5px; }
+.screen details { margin-top: 6px; }
+.screen summary { cursor: pointer; }
 .device { display: flex; gap: 10px; align-items: center; margin-top: 10px; }
 .device span.grow { flex: 1; }
 .providers { display: grid; gap: 10px; max-width: 380px; margin-bottom: 26px; }

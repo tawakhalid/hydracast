@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit",
     "db:local": "wrangler d1 migrations apply hydracast-site --local",
     "db:remote": "wrangler d1 migrations apply hydracast-site --remote",
-    "test": "esbuild src/index.ts --bundle --format=esm --platform=neutral --main-fields=module,main --outfile=test/.worker.mjs --log-level=warning && node test/site.test.mjs && node test/shop.test.mjs"
+    "test": "esbuild src/index.ts --bundle --format=esm --platform=neutral --main-fields=module,main --outfile=test/.worker.mjs --log-level=warning && node test/site.test.mjs && node test/shop.test.mjs && node test/screen.test.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250109.0",

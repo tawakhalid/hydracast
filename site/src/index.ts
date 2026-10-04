@@ -41,6 +41,8 @@ import type { DocId, LegalDoc } from './legal'
 import { DOCS, FEE_PERCENT, HELP_ACCOUNTS, HOLD_DAYS, MIN_AGE, MIN_PAYOUT_CENTS, OPERATOR, REQUIRED, SELLER_AGE } from './legal'
 import type { Graphic } from './graphics'
 import { imageInfo, MAX_GRAPHIC_BYTES, MAX_GRAPHICS, safeName, useOf, zip } from './graphics'
+import type { Item, Screened, Store } from './screen'
+import { enqueue, runScreening, screeningOf } from './screen'
 
 export interface Env {
   DB: D1Database
@@ -53,7 +55,13 @@ export interface Env {
   GOOGLE_CLIENT_SECRET?: string
   KICK_CLIENT_ID?: string
   KICK_CLIENT_SECRET?: string
-  /** Selling is switched on by giving the site PayPal credentials. */
+  /** 'on' lets packs be sold; anything else keeps the whole library free. */
+  SALES?: string
+  /** Workers AI, which looks at uploaded pictures. Without it they are left to the reviewer. */
+  AI?: { run(model: string, input: unknown): Promise<unknown> }
+  /** The vision model asked about pictures, if not the usual one. */
+  SCREEN_MODEL?: string
+  /** Selling also needs PayPal credentials. */
   PAYPAL_CLIENT_ID?: string
   PAYPAL_CLIENT_SECRET?: string
   /** 'live' takes real money; anything else is PayPal's sandbox. */
@@ -185,6 +193,51 @@ const graphicsOf = (pack: { graphics?: string }): Graphic[] => {
 const fileKey = (id: string): string => `packs/${id}.${PACK_EXTENSION}`
 const previewKey = (id: string): string => `previews/${id}`
 const videoKey = (id: string): string => `previews/${id}.video`
+
+/** Where screening finds an upload's files. */
+const SCREEN_STORE: Store = {
+  packKey: fileKey,
+  key: (id, ref) => (ref === 'preview' ? previewKey(id) : ref === 'video' ? videoKey(id) : graphicKey(id, Number(ref.split(':')[1])))
+}
+
+/** How long screening may run after an upload, and on each turn of the timer. */
+const SCREEN_MS = 20_000
+
+/** Every word a pack shows or carries, each with what it is, for screening. */
+function wordsOf(row: { name: string; description: string; tags: string }, pack: Pack | null, art: { name: string }[]): [string, string][] {
+  const words: [string, string][] = [
+    ['The name', row.name],
+    ['The description', row.description],
+    ['The tags', row.tags]
+  ]
+  for (const g of art) words.push(['A picture name', g.name])
+  if (pack) {
+    for (const asset of Object.values(pack.assets)) words.push(['A file name', asset.name])
+    // Scene and source names, and whatever its text sources say.
+    const said: string[] = []
+    const walk = (value: unknown, key = ''): void => {
+      if (typeof value === 'string') {
+        if (['name', 'text', 'url'].includes(key) && value.length <= 2000) said.push(value)
+      } else if (Array.isArray(value)) value.forEach((v) => walk(v, key))
+      else if (value && typeof value === 'object') for (const [k, v] of Object.entries(value)) walk(v, k)
+    }
+    walk(pack.scenes)
+    words.push(['A scene, a source or its text', said.join('\n')])
+  }
+  return words
+}
+
+/** The files of an upload that screening goes through. */
+const itemsOf = (pack: Pack | null, art: { n: number; name: string }[], hasVideo: boolean): Item[] => [
+  { ref: 'preview', label: 'The preview picture' },
+  ...(hasVideo ? [{ ref: 'video', label: 'The preview video' }] : []),
+  ...art.map((g) => ({ ref: `graphic:${g.n}`, label: g.name })),
+  ...(pack
+    ? Object.entries(pack.assets)
+        .filter(([, asset]) => asset.data)
+        .map(([id, asset]) => ({ ref: `asset:${id}`, label: asset.name }))
+    : [])
+]
 
 const list = (json: string): string[] => {
   try {
@@ -350,7 +403,7 @@ async function browse(request: Request, env: Env, viewer: Viewer | null): Promis
       <span class="label">Price</span>
       <a class="chip ${price === '' ? 'on' : ''}" href="${link({ price: '', page: '' })}">Any</a>
       <a class="chip ${price === 'free' ? 'on' : ''}" href="${link({ price: 'free', page: '' })}">${icon('gift', 14)} Free</a>
-      <a class="chip ${price === 'paid' ? 'on' : ''}" href="${link({ price: 'paid', page: '' })}">${icon('tag', 14)} Paid</a>
+      ${salesOpen(env) ? html`<a class="chip ${price === 'paid' ? 'on' : ''}" href="${link({ price: 'paid', page: '' })}">${icon('tag', 14)} Paid</a>` : ''}
       <span class="spacer"></span>
       <span class="label">Sort</span>
       <a class="chip ${sort === 'new' ? 'on' : ''}" href="${link({ sort: 'new', page: '' })}">${icon('clock', 14)} Newest</a>
@@ -878,7 +931,7 @@ async function agreePage(env: Env, viewer: Viewer, next: string, error = ''): Pr
         </div>
         <p class="hint">
           In short: no sexual or suggestive content anywhere, only share work that is yours, and packs are for your
-          own streams. Sellers get the price minus Hydracast's ${FEE_PERCENT}% platform fee and PayPal's fee.
+          own streams. ${salesOpen(env) ? `Sellers get the price minus Hydracast's ${FEE_PERCENT}% platform fee and PayPal's fee.` : 'Every pack is free for now - selling is not open.'}
         </p>
       </div>
       <form class="stack box" method="post" action="/agree">
@@ -1133,7 +1186,8 @@ async function accountPage(env: Env, viewer: Viewer, notice = '', bad = false): 
       </div>
     </div>
     <div class="split">
-      <form class="stack box" method="post" action="/account/paypal">
+      ${salesOpen(env) || earnings.sales || earnings.sent
+        ? html`<form class="stack box" method="post" action="/account/paypal">
         <b>Getting paid</b>
         <label
           >PayPal address your earnings are sent to
@@ -1153,7 +1207,11 @@ async function accountPage(env: Env, viewer: Viewer, notice = '', bad = false): 
             >`}
         <button>Save PayPal address</button>
         <a class="hint" href="/orders"><u>See every sale and purchase</u></a>
-      </form>
+      </form>`
+        : html`<div class="box">
+            <b>Everything here is free</b>
+            <p class="hint">Selling is not open, so no pack can be priced and nobody is charged. Whatever you publish is shared free with the community.</p>
+          </div>`}
       <div class="box">
         <b>PCs signed in to this account</b>
         <p class="hint">Purchased packs work on up to ${MAX_DEVICES} PCs. Sign one out to free its place.</p>
@@ -1212,15 +1270,49 @@ async function accountPage(env: Env, viewer: Viewer, notice = '', bad = false): 
   return respond(page('Account', viewer, body, notice ? { text: notice, bad } : undefined))
 }
 
+const FLAG_KINDS: Record<string, string> = { copy: 'Copied file', brand: 'Another store', sexual: 'Sexual content' }
+
+/** What screening found in a pack, as the reviewer reads it. */
+function screeningNote(found: Screened | undefined): Safe {
+  if (!found || !found.seen) return html`<div class="screen"><span class="status pending">Not screened yet</span></div>`
+  return html`<div class="screen">
+    ${found.flagged.length
+      ? html`<ul class="flags">
+          ${found.flagged.slice(0, 12).map(
+            (f) =>
+              html`<li>
+                <span class="status rejected">${FLAG_KINDS[f.kind] ?? f.kind}</span> ${f.detail}${f.pack
+                  ? html` - <a href="/packs/${f.pack}"><u>see it</u></a>`
+                  : ''}
+              </li>`
+          )}
+          ${found.flagged.length > 12 ? html`<li>and ${found.flagged.length - 12} more.</li>` : ''}
+        </ul>`
+      : found.waiting
+        ? ''
+        : html`<span class="status approved">Screening found nothing</span>`}
+    ${found.waiting ? html`<span class="status pending">Still screening ${found.waiting} file${found.waiting === 1 ? '' : 's'}</span>` : ''}
+    ${found.unchecked.length
+      ? html`<details class="hint">
+          <summary>${found.unchecked.length} not looked at automatically - look yourself</summary>
+          ${found.unchecked.slice(0, 40).join('; ')}
+        </details>`
+      : ''}
+  </div>`
+}
+
 async function adminPage(env: Env, viewer: Viewer, notice = ''): Promise<Response> {
   const { results } = await env.DB.prepare(
     `SELECT ${PACK_COLUMNS} WHERE packs.status = 'pending' ORDER BY packs.created_at ASC LIMIT 100`
   ).all<PackRow>()
+  const screened = await screeningOf(env, results.map((pack) => pack.id))
   const body = html`
     <h1>Waiting for review</h1>
     <p class="sub">
       Oldest first. Download a pack and install it in Hydracast to see it before approving - a pack
-      can only use the files inside it, but those files are whatever its creator put there.
+      can only use the files inside it, but those files are whatever its creator put there. Every upload is
+      screened first for copied files, other stores' names and sexual content, and what that found is under each
+      pack. It is a pointer, not a verdict - a clean result does not replace looking.
     </p>
     ${results.length
       ? html`<div class="rows">
@@ -1238,10 +1330,11 @@ async function adminPage(env: Env, viewer: Viewer, notice = ''): Promise<Respons
                 </div>
                 ${pack.has_pack ? html`<a class="hint" href="/packs/${pack.id}/download"><u>Download to inspect</u></a> ` : ''}
                 ${graphicsOf(pack).length ? html`<a class="hint" href="/packs/${pack.id}/graphics"><u>Download the pictures</u></a>` : ''}
+                ${screeningNote(screened.get(pack.id))}
               </div>
               <form method="post" action="/admin/packs/${pack.id}">
                 <input name="reason" placeholder="Reason, if rejecting" maxlength="200" />
-                <button name="decision" value="approved" class="primary">Approve</button>
+                <button name="decision" value="approved" class="primary">${screened.get(pack.id)?.flagged.length ? 'Approve anyway' : 'Approve'}</button>
                 <button name="decision" value="rejected" class="danger">Reject</button>
               </form>
             </div>`
@@ -1352,7 +1445,28 @@ async function oauthCallback(request: Request, env: Env, viewer: Viewer | null, 
   return redirect(next, [clear, ['set-cookie', await startSession(request, env, userId)]])
 }
 
-async function upload(request: Request, env: Env, viewer: Viewer): Promise<Response> {
+/**
+ * Queues a pack that was published before screening existed, so that its
+ * files are fingerprinted too and a re-upload of them is caught.
+ */
+async function screenOlder(env: Env): Promise<void> {
+  const row = await env.DB.prepare(
+    `SELECT ${PACK_COLUMNS} WHERE NOT EXISTS (SELECT 1 FROM screenings WHERE screenings.pack_id = packs.id) ORDER BY packs.created_at LIMIT 1`
+  ).first<PackRow>()
+  if (!row) return
+  let pack: Pack | null = null
+  if (row.has_pack) {
+    try {
+      const read = readPack(await (await env.PACKS.get(fileKey(row.id)))?.json())
+      if (typeof read !== 'string') pack = read
+    } catch {
+      // A pack whose file cannot be read is screened by its words and pictures alone.
+    }
+  }
+  await enqueue(env, row.id, wordsOf(row, pack, graphicsOf(row)), itemsOf(pack, graphicsOf(row), !!row.preview_video))
+}
+
+async function upload(request: Request, env: Env, viewer: Viewer, ctx: ExecutionContext): Promise<Response> {
   if (env.PACKS === NO_STORAGE) {
     return uploadPage(env, viewer, 'Publishing is not open yet - file storage for the site is still being set up.')
   }
@@ -1488,6 +1602,9 @@ async function upload(request: Request, env: Env, viewer: Viewer): Promise<Respo
   if (!accepted) await recordAgreement(request, env, viewer.id, ['creator'], 'upload', { age: age as 'adult' | 'guardian' })
   // The creator's word that this pack follows the rules, kept with the pack's id.
   await recordAgreement(request, env, viewer.id, ['guidelines'], 'upload', { subject: id })
+  // What the upload says is screened now; its files straight after, off the creator's time.
+  await enqueue(env, id, wordsOf({ name, description, tags }, pack, art), itemsOf(pack, art, !!video))
+  ctx.waitUntil(runScreening(env, SCREEN_STORE, SCREEN_MS, id).catch(() => undefined))
   return redirect(`/packs/${id}?sent=1`)
 }
 
@@ -1545,6 +1662,7 @@ async function removePack(env: Env, viewer: Viewer, id: string): Promise<Respons
   } else {
     await env.DB.batch([
       env.DB.prepare('DELETE FROM saved_packs WHERE pack_id = ?').bind(id),
+      env.DB.prepare('DELETE FROM screenings WHERE pack_id = ?').bind(id),
       env.DB.prepare('DELETE FROM packs WHERE id = ?').bind(id)
     ])
     await env.PACKS.delete([fileKey(id), previewKey(id), videoKey(id), ...graphicsOf(pack).map((g) => graphicKey(id, g.n))])
@@ -1877,7 +1995,9 @@ async function landing(env: Env, viewer: Viewer | null): Promise<Response> {
       <div class="pillars">
         <div class="pillar"><span class="ic">${icon('upload', 22)}</span><b>Anyone can publish</b><span>Export your scenes from Hydracast, or upload pictures for a channel page, and share them with everyone.</span></div>
         <div class="pillar"><span class="ic">${icon('shield', 22)}</span><b>Checked by people</b><span>Nothing is listed until someone has looked at it. A pack can only use the files inside it.</span></div>
-        <div class="pillar"><span class="ic">${icon('heart', 22)}</span><b>Free first, fair when not</b><span>Most packs cost nothing. When a creator sells one, they keep what is left after PayPal and a ${env.COMMISSION_PERCENT || '10'}% share that keeps the site running.</span></div>
+        <div class="pillar"><span class="ic">${icon('heart', 22)}</span>${salesOpen(env)
+          ? html`<b>Free first, fair when not</b><span>Most packs cost nothing. When a creator sells one, they keep what is left after PayPal and a ${env.COMMISSION_PERCENT || '10'}% share that keeps the site running.</span>`
+          : html`<b>Free, all of it</b><span>Every pack here costs nothing. Creators share their work with the community, and nobody is charged.</span>`}</div>
       </div>
       ${creators.length
         ? html`<div class="creators">
@@ -2493,6 +2613,16 @@ export default {
     secured.headers.set('strict-transport-security', 'max-age=31536000; includeSubDomains')
     if (!secured.headers.has('x-content-type-options')) secured.headers.set('x-content-type-options', 'nosniff')
     return secured
+  },
+
+  /** The timer: goes back over one older pack, and carries on screening what is waiting. */
+  async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(
+      (async () => {
+        await screenOlder(env)
+        await runScreening(env, SCREEN_STORE, SCREEN_MS)
+      })()
+    )
   }
 }
 
@@ -2602,7 +2732,7 @@ async function route(request: Request, bound: Env, ctx: ExecutionContext): Promi
       if (report) return submitReport(request, env, viewer, report[1])
       if (!viewer) return signInFirst()
 
-      if (path === '/upload') return upload(request, env, viewer)
+      if (path === '/upload') return upload(request, env, viewer, ctx)
       if (path === '/account') {
         const name = cleanName(String((await request.formData()).get('name') ?? ''), '')
         if (!name) return accountPage(env, viewer, 'Choose a name to show on your packs.', true)

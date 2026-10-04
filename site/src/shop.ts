@@ -21,8 +21,12 @@ export const currencyOf = (env: Env): string => (env.CURRENCY || 'USD').toUpperC
 export const money = (cents: number, currency = 'USD'): string =>
   `${(cents / 100).toFixed(2)} ${currency}`
 
-/** Sales are open once the site has been given PayPal credentials. */
-export const salesOpen = (env: Env): boolean => !!env.PAYPAL_CLIENT_ID && !!env.PAYPAL_CLIENT_SECRET
+/**
+ * Sales are open only when the site says so (SALES = "on") and has been given
+ * PayPal credentials. Otherwise every pack is free: none can be priced, and
+ * one that already has a price cannot be bought.
+ */
+export const salesOpen = (env: Env): boolean => env.SALES === 'on' && !!env.PAYPAL_CLIENT_ID && !!env.PAYPAL_CLIENT_SECRET
 
 /**
  * Splits a sale. The processor's fee comes off first, then the site's

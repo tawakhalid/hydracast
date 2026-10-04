@@ -87,6 +87,7 @@ const options = (admin = '') => ({
   r2Buckets: ['PACKS'],
   bindings: {
     ADMIN_USER_IDS: admin,
+    SALES: 'on',
     PAYPAL_CLIENT_ID: 'pp-id',
     PAYPAL_CLIENT_SECRET: 'pp-secret',
     LICENSE_PRIVATE_KEY: privateKey
@@ -95,7 +96,7 @@ const options = (admin = '') => ({
 })
 const mf = new Miniflare(options())
 let db = await mf.getD1Database('DB')
-const schema = ['0001_init.sql', '0002_shop.sql', '0003_preview_video.sql', '0004_saved_packs.sql', '0005_kinds_and_graphics.sql', '0006_agreements_reports_refunds.sql'].map((f) => fs.readFileSync(path.join(here, '..', 'migrations', f), 'utf-8')).join(';')
+const schema = ['0001_init.sql', '0002_shop.sql', '0003_preview_video.sql', '0004_saved_packs.sql', '0005_kinds_and_graphics.sql', '0006_agreements_reports_refunds.sql', '0007_screening.sql'].map((f) => fs.readFileSync(path.join(here, '..', 'migrations', f), 'utf-8')).join(';')
 for (const statement of schema.replace(/--.*$/gm, '').split(';').map((s) => s.trim()).filter(Boolean)) {
   await db.prepare(statement).run()
 }
