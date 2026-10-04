@@ -6,6 +6,9 @@ import type {
   AuthStatus,
   CheckResult,
   EncoderKind,
+  GpuInfo,
+  PreviewQuality,
+  RenderGpu,
   Platform,
   PlatformKind,
   StreamInfo
@@ -75,6 +78,13 @@ export default function SettingsModal({
   onRefreshKey
 }: Props) {
   const [tab, setTab] = useState<Tab>('destinations')
+  const [gpus, setGpus] = useState<GpuInfo[]>([])
+  useEffect(() => {
+    void window.hydracast.getGpus().then(setGpus)
+  }, [])
+  // One entry per card that can encode; only NVENC can tell two cards of the same make apart.
+  const encodeCards = gpus.filter((g) => g.encoder && (g.index === 0 || g.encoder === 'nvenc'))
+  const drawingOn = gpus.find((g) => g.active)
   const [draft, setDraft] = useState<AppConfig>(() => structuredClone(config))
   const [openId, setOpenId] = useState<string | null>(
     focusPlatformId ?? config.platforms[0]?.id ?? null
@@ -964,14 +974,27 @@ export default function SettingsModal({
                       <label>Encoder</label>
                       <select
                         className="input"
-                        value={draft.studio.encoder}
-                        onChange={(e) => patchStudio({ encoder: e.target.value as EncoderKind })}
+                        value={`${draft.studio.encoder}:${draft.studio.encoder === 'nvenc' ? (draft.studio.encoderDevice ?? 0) : 0}`}
+                        onChange={(e) => {
+                          const [kind, device] = e.target.value.split(':')
+                          patchStudio({ encoder: kind as EncoderKind, encoderDevice: Number(device) || 0 })
+                        }}
                       >
-                        <option value="auto">Auto - use the GPU when it can</option>
-                        <option value="x264">x264 (CPU)</option>
-                        <option value="nvenc">NVENC (NVIDIA)</option>
-                        <option value="qsv">QuickSync (Intel)</option>
-                        <option value="amf">AMF (AMD)</option>
+                        <option value="auto:0">Auto - use a graphics card when it can</option>
+                        {encodeCards.map((g) => (
+                          <option key={`${g.encoder}:${g.index}`} value={`${g.encoder}:${g.index}`}>
+                            {g.name}
+                          </option>
+                        ))}
+                        {/* A choice made on other hardware stays visible rather than silently changing. */}
+                        {(['nvenc', 'qsv', 'amf'] as const)
+                          .filter((kind) => draft.studio.encoder === kind && !encodeCards.some((g) => g.encoder === kind && g.index === (kind === 'nvenc' ? (draft.studio.encoderDevice ?? 0) : 0)))
+                          .map((kind) => (
+                            <option key={kind} value={`${kind}:${kind === 'nvenc' ? (draft.studio.encoderDevice ?? 0) : 0}`}>
+                              {{ nvenc: 'NVENC (NVIDIA)', qsv: 'QuickSync (Intel)', amf: 'AMF (AMD)' }[kind]} - not found in this PC
+                            </option>
+                          ))}
+                        <option value="x264:0">Processor (x264) - no graphics card</option>
                       </select>
                     </div>
                     <div className="field">
@@ -1066,6 +1089,40 @@ export default function SettingsModal({
                 title="Suggest the game being played"
                 description="When a game comes to the front, offer to set it as the category on every connected destination"
               />
+              <div className="row c2" style={{ margin: '10px 0' }}>
+                <div className="field">
+                  <label>Preview quality</label>
+                  <select
+                    className="input"
+                    value={draft.settings.previewQuality}
+                    onChange={(e) => patchSettings({ previewQuality: e.target.value as PreviewQuality })}
+                  >
+                    <option value="full">Full - every frame, full size</option>
+                    <option value="low">Low - a small picture, a few times a second</option>
+                    <option value="off">Off - no preview</option>
+                  </select>
+                  <div className="hint">Only what you see here. Your stream and recordings stay at full quality.</div>
+                </div>
+                <div className="field">
+                  <label>Draw the studio on</label>
+                  <select
+                    className="input"
+                    value={draft.settings.renderGpu}
+                    onChange={(e) => patchSettings({ renderGpu: e.target.value as RenderGpu })}
+                  >
+                    <option value="auto">Automatic - let Windows choose</option>
+                    <option value="high">The fastest graphics card</option>
+                    <option value="low">The power-saving graphics card</option>
+                  </select>
+                  <div className="hint">
+                    {drawingOn ? `Now drawing on ${drawingOn.name}. ` : ''}
+                    {gpus.length > 1
+                      ? 'If the game uses the fastest card flat out, the power-saving one can keep Hydracast smooth.'
+                      : 'This PC has one graphics card, so this changes nothing.'}{' '}
+                    {draft.settings.renderGpu !== config.settings.renderGpu ? <b>Takes effect after Hydracast is restarted.</b> : null}
+                  </div>
+                </div>
+              </div>
               <Check
                 checked={draft.settings.autoReconnect}
                 onChange={(v) => patchSettings({ autoReconnect: v })}

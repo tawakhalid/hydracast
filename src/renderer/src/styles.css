@@ -2623,6 +2623,24 @@ select.input option {
   touch-action: none;
 }
 
+/* With the preview switched off the stage still takes clicks and drags; it just shows nothing. */
+.studio-stage.unshown {
+  background: #05060a;
+}
+
+.studio-stage.unshown::before {
+  content: attr(data-note);
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-faint);
+  pointer-events: none;
+}
+
 .studio-stage canvas {
   display: block;
   width: 100%;

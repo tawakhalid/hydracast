@@ -37,6 +37,7 @@ import type { RecordingState } from '@shared/recording'
 import {
   addPlatform,
   getConfig,
+  earlyRenderGpu,
   initConfig,
   lostSecrets,
   removePlatform,
@@ -66,6 +67,7 @@ import { closeVault, setVaultReader } from './media'
 import { readPack, withoutData } from '@shared/pack'
 import { DEFAULT_SITE_URL, LICENCE_PUBLIC_KEY } from '@shared/site'
 import { checkForUpdate, initUpdater, installUpdate, stopUpdater, updateState } from './updater'
+import { listGpus } from './gpus'
 import { ensureStudio } from '@shared/studio'
 import os from 'os'
 import { discardPack, installPackFiles, openPack, writePack } from './packs'
@@ -747,7 +749,8 @@ function applyStudioChange(before: StudioConfig, after: StudioConfig): void {
     before.fps !== after.fps ||
     before.videoBitrate !== after.videoBitrate ||
     before.audioBitrate !== after.audioBitrate ||
-    before.encoder !== after.encoder
+    before.encoder !== after.encoder ||
+    (before.encoderDevice ?? 0) !== (after.encoderDevice ?? 0)
   if (encodingChanged && feed.running) {
     log('info', 'studio', 'Output settings changed - they apply the next time you go live')
   }
@@ -1410,6 +1413,7 @@ function registerIpc(): void {
   )
 
   ipcMain.handle('system:encoders', () => detectEncoders(getConfig().settings))
+  ipcMain.handle('system:gpus', () => listGpus())
   ipcMain.handle('system:ffmpeg-path', () => resolveFfmpeg(getConfig().settings))
   ipcMain.handle('system:pick-ffmpeg', async () => {
     const result = await dialog.showOpenDialog({
@@ -1452,6 +1456,11 @@ protocol.registerSchemesAsPrivileged([
     privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true }
   }
 ])
+
+// Which graphics card the studio is drawn on. Chromium decides once, at start.
+const renderGpu = earlyRenderGpu()
+if (renderGpu === 'high') app.commandLine.appendSwitch('force_high_performance_gpu')
+if (renderGpu === 'low') app.commandLine.appendSwitch('force_low_power_gpu')
 
 // A second instance would fight over the RTMP port.
 const gotLock = app.requestSingleInstanceLock()

@@ -979,6 +979,7 @@ export default function App() {
       body = (
         <StudioPreview
           studio={config.studio}
+          quality={config.settings.previewQuality}
           selectedId={selectedSource}
           selectedIds={selection}
           onSelect={selectSource}

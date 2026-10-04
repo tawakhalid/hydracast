@@ -158,6 +158,24 @@ export const DEFAULT_PANELS: PanelState[] = [
   { id: 'activity', region: 'right', order: 1, flex: 1, visible: true, collapsed: false }
 ]
 
+export type RenderGpu = 'auto' | 'high' | 'low'
+/** 'low' shows a small picture refreshed a few times a second; 'off' shows none. */
+export type PreviewQuality = 'full' | 'low' | 'off'
+
+export type GpuVendor = 'nvidia' | 'amd' | 'intel' | 'other'
+
+/** A graphics card in this PC. */
+export interface GpuInfo {
+  name: string
+  vendor: GpuVendor
+  /** The hardware encoder its maker provides, if any. */
+  encoder: 'nvenc' | 'amf' | 'qsv' | null
+  /** Its place among cards from the same maker, 0 first. */
+  index: number
+  /** Hydracast is drawing on this one right now. */
+  active: boolean
+}
+
 export interface AppSettings {
   /** Port the local RTMP ingest server listens on - point Streamlabs here. */
   rtmpPort: number
@@ -192,6 +210,13 @@ export interface AppSettings {
   streamInfo: StreamInfoPlan
   /** Offer to set the category when a game comes to the front. */
   suggestGame: boolean
+  /**
+   * Which graphics card the studio is drawn on: Windows' choice, the fast one
+   * or the power-saving one. Read when the app starts, so a change needs a restart.
+   */
+  renderGpu: RenderGpu
+  /** How much work goes into the preview. Never changes what is streamed. */
+  previewQuality: PreviewQuality
   /** Where recordings and replays go, and in what shape. */
   recording: RecordingSettings
   /** Keys that work with Hydracast in the background: action -> accelerator. */
@@ -747,6 +772,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'midnight',
   streamInfo: { enabled: false, title: '', overrides: {}, categories: {} },
   suggestGame: true,
+  renderGpu: 'auto',
+  previewQuality: 'full',
   recording: { ...DEFAULT_RECORDING },
   hotkeys: {}
 }

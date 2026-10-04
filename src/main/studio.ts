@@ -133,6 +133,8 @@ export function buildFeedArgs(studio: StudioConfig, encoder: string, target: str
     '-vf',
     `fps=${fps},scale=${studio.width}:${studio.height},format=yuv420p`,
     ...encoderArgs(encoder, bitrate, bitrate * 2, gop),
+    // Only NVENC can be pointed at one of several cards from the same maker.
+    ...(encoder === 'h264_nvenc' && studio.encoderDevice ? ['-gpu', String(studio.encoderDevice)] : []),
     // Closes the small gaps a browser recorder leaves in silent audio, which
     // would otherwise drift the sound against the picture over a long stream.
     '-af',

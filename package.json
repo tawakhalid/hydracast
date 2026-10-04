@@ -1,6 +1,6 @@
 {
   "name": "hydracast",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "description": "Hydracast - free multi-platform live broadcast studio and relay",
   "main": "./out/main/index.js",
   "author": {
@@ -17,7 +17,7 @@
     "dist": "electron-vite build && electron-builder --win --publish never",
     "dist:portable": "electron-vite build && electron-builder --win portable --publish never",
     "test": "npm run test:ci && npm run test:pipeline && npm run test:updater",
-    "test:ci": "npm run test:layout && npm run test:studio && npm run test:gamematch && npm run test:packs && npm run test:account && npm run test:recording && npm run test:slobs && npm run test:kick && npm run test:activity && npm run test:viewers && npm run test:auth && npm run test:kick-auth && npm run test:secrets",
+    "test:ci": "npm run test:layout && npm run test:studio && npm run test:gamematch && npm run test:packs && npm run test:account && npm run test:recording && npm run test:slobs && npm run test:kick && npm run test:activity && npm run test:viewers && npm run test:auth && npm run test:kick-auth && npm run test:secrets && npm run test:gpus",
     "test:activity": "esbuild test/activity.test.ts --bundle --platform=node --format=cjs --outfile=test/.activity.cjs --alias:electron=./test/electron-stub.js --alias:@shared=./src/shared && node test/.activity.cjs",
     "test:stacking": "electron test/stacking.test.js",
     "test:studio": "esbuild test/studio.test.ts --bundle --platform=node --format=cjs --outfile=test/.studio.cjs --alias:@shared=./src/shared && node test/.studio.cjs",
@@ -34,6 +34,7 @@
     "test:auth": "esbuild test/auth.test.ts --bundle --platform=node --format=cjs --outfile=test/.auth.cjs --alias:electron=./test/electron-stub.js --alias:@shared=./src/shared && node test/.auth.cjs",
     "test:kick-auth": "esbuild test/kick-auth.test.ts --bundle --platform=node --format=cjs --outfile=test/.kick-auth.cjs --alias:electron=./test/electron-stub.js --alias:@shared=./src/shared && node test/.kick-auth.cjs",
     "test:updater": "esbuild test/updater.test.ts --bundle --platform=node --format=cjs --outfile=test/.updater.cjs --external:electron --external:electron-updater --alias:@shared=./src/shared --log-level=warning && electron test/.updater.cjs install && electron test/.updater.cjs tampered && electron test/.updater.cjs portable && electron test/.updater.cjs current",
+    "test:gpus": "esbuild test/gpus.test.ts --bundle --platform=node --format=cjs --outfile=test/.gpus.cjs --alias:electron=./test/electron-stub.js --external:node-media-server --alias:@shared=./src/shared --log-level=warning && node test/.gpus.cjs",
     "test:secrets": "esbuild test/secrets.test.ts --bundle --platform=node --format=cjs --outfile=test/.secrets.cjs --alias:@shared=./src/shared && node test/.secrets.cjs"
   },
   "dependencies": {

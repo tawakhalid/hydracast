@@ -84,6 +84,21 @@ function migrate(raw: Partial<AppConfig>): AppConfig {
   return { settings, platforms, studio }
 }
 
+/**
+ * Which graphics card to draw on, read straight from the settings file.
+ * Chromium has to be told before the app is ready, which is before the
+ * settings proper can be loaded - they need the keychain, which needs the app.
+ */
+export function earlyRenderGpu(): 'auto' | 'high' | 'low' {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'hydracast.config.json'), 'utf-8'))
+    const choice = raw?.settings?.renderGpu
+    return choice === 'high' || choice === 'low' ? choice : 'auto'
+  } catch {
+    return 'auto'
+  }
+}
+
 export function initConfig(): AppConfig {
   configPath = path.join(app.getPath('userData'), 'hydracast.config.json')
   try {

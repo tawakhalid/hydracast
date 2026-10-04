@@ -5,7 +5,7 @@ import type {
   PointerEvent as ReactPointerEvent
 } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
-import type { IngestState } from '@shared/types'
+import type { IngestState, PreviewQuality } from '@shared/types'
 import type { Box, ResizeHandle, SceneSource, StudioConfig } from '@shared/studio'
 import {
   activeScene,
@@ -24,7 +24,7 @@ import {
   rotationTo,
   snapMove
 } from '@shared/studio'
-import { compositor } from '../studio/compositor'
+import { compositor, PREVIEW_LOW_FPS } from '../studio/compositor'
 import type { EditHistory, SourceActions, SourceTool } from '../studio/sourceMenu'
 import { copySource, pasteSource, remove, sourceMenu, transform } from '../studio/sourceMenu'
 import { PlusIcon, SignalIcon } from '../icons'
@@ -33,6 +33,8 @@ import type { MenuState } from './ContextMenu'
 
 interface Props {
   studio: StudioConfig
+  /** How much work goes into what is shown here. What is streamed is not affected. */
+  quality: PreviewQuality
   /** The source selected last, which is the one the handles belong to. */
   selectedId: string | null
   /** Every selected source. */
@@ -66,6 +68,7 @@ const SNAP_PX = 8
  */
 export default function StudioPreview({
   studio,
+  quality,
   selectedId,
   selectedIds,
   onSelect,
@@ -114,20 +117,37 @@ export default function StudioPreview({
   const studioMode = studio.draft !== null
 
   // Borrow the compositor's canvases for as long as this panel is on screen.
+  // At low quality the full-size canvases stay off screen, where Chromium does
+  // not have to present them, and a small copy refreshed a few times a second
+  // stands in; with the preview off, nothing is shown at all.
   useEffect(() => {
+    compositor.previewQuality = quality
     const stage = stageRef.current
-    if (!stage) return
-    const placed: [HTMLElement, HTMLCanvasElement][] = [
-      [stage, studioMode ? compositor.draftCanvas : compositor.canvas]
-    ]
-    if (studioMode && programRef.current) placed.push([programRef.current, compositor.canvas])
+    if (!stage || quality === 'off') return
+    const sources: [HTMLElement, HTMLCanvasElement][] = [[stage, studioMode ? compositor.draftCanvas : compositor.canvas]]
+    if (studioMode && programRef.current) sources.push([programRef.current, compositor.canvas])
+    const refresh: (() => void)[] = []
+    const placed: [HTMLElement, HTMLCanvasElement][] =
+      quality === 'full'
+        ? sources
+        : sources.map(([parent, source]) => {
+            const copy = document.createElement('canvas')
+            copy.width = Math.max(160, Math.round(studio.width / 3))
+            copy.height = Math.max(90, Math.round(studio.height / 3))
+            const ctx = copy.getContext('2d', { alpha: false })
+            refresh.push(() => ctx?.drawImage(source, 0, 0, copy.width, copy.height))
+            return [parent, copy] as [HTMLElement, HTMLCanvasElement]
+          })
+    for (const draw of refresh) draw()
+    const timer = refresh.length ? setInterval(() => refresh.forEach((draw) => draw()), 1000 / PREVIEW_LOW_FPS) : null
     for (const [parent, canvas] of placed) parent.prepend(canvas)
     return () => {
+      if (timer) clearInterval(timer)
       for (const [parent, canvas] of placed) {
         if (canvas.parentElement === parent) parent.removeChild(canvas)
       }
     }
-  }, [studioMode])
+  }, [studioMode, quality, studio.width, studio.height])
 
   // The studio as the editor sees it: the draft's scenes in studio mode.
   const view = editedStudio(studio)
@@ -350,7 +370,8 @@ export default function StudioPreview({
     <div className="preview studio-preview" ref={frameRef}>
       <div
         ref={stageRef}
-        className="studio-stage"
+        className={`studio-stage${quality === 'off' ? ' unshown' : ''}`}
+        data-note={quality === 'off' ? 'The preview is switched off to save work. Your stream is not affected.' : undefined}
         tabIndex={0}
         style={{ left: fit.x, top: fit.y, width: fit.width, height: fit.height }}
         onPointerDown={startMove}

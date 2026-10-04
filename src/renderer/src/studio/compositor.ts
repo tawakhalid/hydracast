@@ -31,6 +31,10 @@ import {
 } from '@shared/studio'
 import { cssFilter, filterOf, maskRadius, scrollOffset } from '@shared/filters'
 import { pickGameTarget } from '@shared/gamematch'
+import type { PreviewQuality } from '@shared/types'
+
+/** How often the preview is refreshed at low quality. */
+export const PREVIEW_LOW_FPS = 12
 import { AUDIO_WORKLETS } from './worklets'
 import { Keyer } from './keyer'
 
@@ -1641,12 +1645,23 @@ export class Compositor {
     return config.draft ? [config, editedStudio(config)] : [config]
   }
 
+  /**
+   * How much work goes into the picture only the streamer sees. In studio mode
+   * that is the draft: at 'low' it is painted a few times a second instead of
+   * every frame, and at 'off' not at all. What is on air is always painted in full.
+   */
+  previewQuality: PreviewQuality = 'full'
+  private frameCount = 0
+
   private draw(): void {
     const config = this.config
     if (!config) return
     this.pruneAlerts(config)
     const targets = [this.liveCtx, this.draftCtx]
+    const frame = this.frameCount++
+    const every = this.previewQuality === 'low' ? Math.max(1, Math.round(config.fps / PREVIEW_LOW_FPS)) : 1
     this.views(config).forEach((view, i) => {
+      if (i === 1 && (this.previewQuality === 'off' || frame % every !== 0)) return
       const ctx = (this.ctx = targets[i])
       this.viewIndex = i
       ctx.globalAlpha = 1

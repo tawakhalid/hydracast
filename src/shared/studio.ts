@@ -752,6 +752,8 @@ export interface StudioConfig {
   videoBitrate: number
   audioBitrate: number
   encoder: EncoderKind
+  /** Which of several cards from the encoder's maker to encode on; 0 is the first. */
+  encoderDevice?: number
   /** What is on air. */
   scenes: Scene[]
   activeSceneId: string
@@ -1157,6 +1159,7 @@ export function ensureStudio(
     videoBitrate: clamp(Math.round(num(raw?.videoBitrate, base.videoBitrate)), 300, 51000),
     audioBitrate: clamp(Math.round(num(raw?.audioBitrate, base.audioBitrate)), 32, 320),
     encoder: raw?.encoder ?? base.encoder,
+    encoderDevice: clamp(Math.round(num(raw?.encoderDevice, 0)), 0, 7),
     scenes,
     activeSceneId: scenes.some((s) => s.id === raw?.activeSceneId)
       ? raw!.activeSceneId!
