@@ -38,6 +38,7 @@ import {
   addPlatform,
   getConfig,
   initConfig,
+  lostSecrets,
   removePlatform,
   saveConfig,
   saveStudio,
@@ -122,6 +123,22 @@ function send(channel: string, ...payload: unknown[]): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send(channel, ...payload)
   }
+}
+
+/**
+ * Hands a link to the browser - but only a web or mail link. Anything else (a
+ * file, a program, another app's URL scheme) is refused, so nothing shown in
+ * the app can be turned into a way to run something on the PC.
+ */
+function openSafely(url: string): Promise<void> {
+  let parsed: URL
+  try {
+    parsed = new URL(url)
+  } catch {
+    return Promise.resolve()
+  }
+  if (!['https:', 'http:', 'mailto:'].includes(parsed.protocol)) return Promise.resolve()
+  return shell.openExternal(parsed.toString())
 }
 
 function log(level: LogEntry['level'], scope: string, message: string): void {
@@ -213,8 +230,16 @@ function createWindow(): void {
           : { ...shared, width: 960, height: 540, minWidth: 320, minHeight: 180 }
       }
     }
-    void shell.openExternal(url)
+    openSafely(url)
     return { action: 'deny' }
+  })
+  // The app's own window only ever shows the app. A link that tries to take it
+  // somewhere else opens in the browser instead.
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    const home = process.env['ELECTRON_RENDERER_URL']
+    if (home && url.startsWith(home)) return
+    event.preventDefault()
+    void openSafely(url)
   })
 
   const devUrl = process.env['ELECTRON_RENDERER_URL']
@@ -227,6 +252,12 @@ function createWindow(): void {
 
 async function bootServices(): Promise<void> {
   const config = getConfig()
+  if (lostSecrets()) {
+    log('warn', 'app', 'Stream keys saved on another PC or Windows account cannot be opened here - enter them again')
+  }
+  if (!safeStorage.isEncryptionAvailable()) {
+    log('warn', 'app', 'Windows data protection is not available, so stream keys are saved without encryption')
+  }
 
   ingest = new IngestServer(config.settings)
   relays = new RelayManager(config.settings)
@@ -1080,7 +1111,7 @@ function registerIpc(): void {
   ipcMain.handle('account:sign-in', async () => {
     try {
       const link = await account.startSignIn(os.hostname())
-      void shell.openExternal(link.verifyUrl)
+      void openSafely(link.verifyUrl)
       return { error: '' }
     } catch (err) {
       return { error: (err as Error).message }
@@ -1375,7 +1406,7 @@ function registerIpc(): void {
     })
     return result.canceled ? null : result.filePaths[0]
   })
-  ipcMain.handle('system:open-external', (_e, url: string) => shell.openExternal(url))
+  ipcMain.handle('system:open-external', (_e, url: string) => openSafely(url))
 
   ipcMain.on('window:minimize', () => mainWindow?.minimize())
   ipcMain.on('window:maximize', () => {
@@ -1432,6 +1463,12 @@ if (!gotLock) {
     })
   })
 }
+
+// No page anywhere in the app may embed another with <webview>, which would
+// get around every setting the app's own windows are given.
+app.on('web-contents-created', (_event, contents) => {
+  contents.on('will-attach-webview', (event) => event.preventDefault())
+})
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit()

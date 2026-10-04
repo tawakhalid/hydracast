@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { motion } from 'framer-motion'
 import type { AuthStatus, Platform } from '@shared/types'
+import { DEFAULT_SITE_URL } from '@shared/site'
 import { AlertIcon, CheckIcon, CopyIcon, LinkIcon, PlatformIcon, PLATFORM_COLORS } from '../icons'
 
 interface Props {
@@ -134,7 +135,11 @@ export default function ConnectModal({ platform, status, onCancel, onCopied }: P
         <div className="connect-actions">
           <div className="hint" style={{ flex: 1, margin: 0 }}>
             Hydracast never sees your password. It asks only to read your stream key, set your title
-            and category, and send chat as you.
+            and category, send chat as you, and see follows, subs and cheers. The access it gets is
+            kept encrypted on this PC, and you can remove it from {platform.name}&apos;s settings at any time.{' '}
+            <a href="#" onClick={(e) => (e.preventDefault(), void window.hydracast.openExternal(`${DEFAULT_SITE_URL}/help/accounts`))}>
+              How this works
+            </a>
           </div>
           <button className="btn" onClick={onCancel}>
             {failed || expired ? 'Close' : 'Cancel'}

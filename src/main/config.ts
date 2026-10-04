@@ -1,4 +1,4 @@
-import { app } from 'electron'
+import { app, safeStorage } from 'electron'
 import { randomUUID } from 'crypto'
 import fs from 'fs'
 import path from 'path'
@@ -14,9 +14,20 @@ import {
 import { DEFAULT_STUDIO, ensureStudio } from '@shared/studio'
 import type { StudioConfig } from '@shared/studio'
 import { ensureHotkeys, ensureRecording } from '@shared/recording'
+import type { Sealer } from './secrets'
+import { fromDisk, toDisk } from './secrets'
 
 let configPath = ''
 let cache: AppConfig | null = null
+/** Set when sealed secrets could not be opened on this PC and must be entered again. */
+let secretsLost = false
+
+/** Windows data protection: only this Windows account on this PC can open what it seals. */
+const sealer: Sealer = {
+  available: () => safeStorage.isEncryptionAvailable(),
+  seal: (text) => safeStorage.encryptString(text),
+  unseal: (data) => safeStorage.decryptString(data)
+}
 
 function makePlatform(kind: PlatformKind, enabled = false): Platform {
   const preset = PLATFORM_PRESETS.find((p) => p.kind === kind)!
@@ -77,7 +88,11 @@ export function initConfig(): AppConfig {
   configPath = path.join(app.getPath('userData'), 'hydracast.config.json')
   try {
     if (fs.existsSync(configPath)) {
-      cache = migrate(JSON.parse(fs.readFileSync(configPath, 'utf-8')))
+      const { config, plain, lost } = fromDisk(JSON.parse(fs.readFileSync(configPath, 'utf-8')), sealer)
+      cache = migrate(config)
+      secretsLost = lost
+      // A file from before secrets were sealed is sealed straight away.
+      if (plain) persist()
     } else {
       cache = defaultConfig()
       persist()
@@ -89,14 +104,24 @@ export function initConfig(): AppConfig {
   return cache
 }
 
+/** Whether stream keys and other secrets had to be dropped because this PC could not open them. */
+export const lostSecrets = (): boolean => secretsLost
+
 export function getConfig(): AppConfig {
   if (!cache) return initConfig()
   return cache
 }
 
+/**
+ * Writes the settings with their secrets sealed. Written beside the real file
+ * and then moved over it, so a crash halfway leaves the old file whole rather
+ * than a broken one.
+ */
 function persist(): void {
   if (!cache || !configPath) return
-  fs.writeFileSync(configPath, JSON.stringify(cache, null, 2), 'utf-8')
+  const temp = `${configPath}.tmp`
+  fs.writeFileSync(temp, JSON.stringify(toDisk(cache, sealer), null, 2), 'utf-8')
+  fs.renameSync(temp, configPath)
 }
 
 export function saveConfig(next: AppConfig): AppConfig {

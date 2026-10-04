@@ -162,6 +162,15 @@ export default function AccountModal({ account, onClose, onInstall, onRestore, o
                 Create an account
               </button>
               {account.error && <div className="hint">{account.error}</div>}
+              <div className="hint" style={{ marginTop: 10 }}>
+                Signing in means you accept the{' '}
+                <a href="#" onClick={(e) => (e.preventDefault(), void window.hydracast.openExternal(`${account.siteUrl}/terms`))}>Terms of Service</a>,{' '}
+                <a href="#" onClick={(e) => (e.preventDefault(), void window.hydracast.openExternal(`${account.siteUrl}/guidelines`))}>Community Guidelines</a> and{' '}
+                <a href="#" onClick={(e) => (e.preventDefault(), void window.hydracast.openExternal(`${account.siteUrl}/privacy`))}>Privacy Policy</a>
+                . You confirm in your browser - Hydracast never sees your password, and keeps its own key for your
+                account encrypted on this PC.{' '}
+                <a href="#" onClick={(e) => (e.preventDefault(), void window.hydracast.openExternal(`${account.siteUrl}/help/accounts`))}>How this works</a>
+              </div>
             </div>
           )}
 
