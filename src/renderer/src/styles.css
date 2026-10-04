@@ -1868,6 +1868,32 @@ select.input option {
   border-color: var(--accent);
 }
 
+/* The count of hidden panels on the Panels button. */
+.panel-menu-count {
+  min-width: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 16px;
+  text-align: center;
+  color: #fff;
+  background: var(--accent);
+}
+
+.panel-menu-pop {
+  width: 220px;
+}
+
+/* A small chooser on a panel's title bar. */
+select.input.sm.panel-select {
+  flex: 0 0 auto;
+  width: auto;
+  height: 26px;
+  padding: 0 24px 0 9px;
+  background-position: calc(100% - 13px) 11px, calc(100% - 8px) 11px;
+}
+
 .layout-hint {
   font-size: 10.5px;
   line-height: 1.45;

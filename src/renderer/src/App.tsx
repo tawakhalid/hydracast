@@ -10,6 +10,7 @@ import type {
   PanelId,
   PanelRegion,
   PanelState,
+  PreviewQuality,
   PlatformKind,
   Snapshot
 } from '@shared/types'
@@ -69,6 +70,7 @@ import PlatformCard from './components/PlatformCard'
 import ActivityPane from './components/ActivityPane'
 import LayoutMenu from './components/LayoutMenu'
 import PanelFrame from './components/PanelFrame'
+import PanelMenu from './components/PanelMenu'
 import ChatPane from './components/ChatPane'
 import ConnectModal from './components/ConnectModal'
 import ReconnectBanner from './components/ReconnectBanner'
@@ -997,6 +999,18 @@ export default function App() {
           destinationCount={liveCount}
         />
       )
+      actions = (
+        <select
+          className="input sm panel-select"
+          value={config.settings.previewQuality}
+          onChange={(e) => patchSettings({ previewQuality: e.target.value as PreviewQuality })}
+          title="How much work goes into this preview. Your stream and recordings stay at full quality."
+        >
+          <option value="full">Preview: Full</option>
+          <option value="low">Preview: Low</option>
+          <option value="off">Preview: Off</option>
+        </select>
+      )
     } else if (panel.id === 'preview') {
       body = (
         <PreviewPane
@@ -1219,6 +1233,11 @@ export default function App() {
             onRevert={revertLayout}
             onRename={renameLayout}
             onDelete={deleteLayout}
+          />
+          <PanelMenu
+            panels={layout.panels}
+            // A panel that comes back is opened up, so it is plain that it did.
+            onToggle={(id, visible) => patchPanel(id, visible ? { visible, collapsed: false } : { visible })}
           />
           <button
             className={`btn icon sm ghost ${editing ? 'active' : ''}`}

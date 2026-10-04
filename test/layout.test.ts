@@ -92,6 +92,10 @@ const hidden = withPanel(base(), 'preview', { visible: false })
 check('a hidden panel drops out of its region', !panelsIn(hidden, 'left').some((p) => p.id === 'preview'))
 check('hiding does not delete the panel', hidden.panels.some((p) => p.id === 'preview'))
 check('editing returns a copy, not the original', hidden.panels !== base().panels)
+const before = base().panels.find((p) => p.id === 'preview')!
+const back = withPanel(withPanel(hidden, 'preview', { collapsed: true }), 'preview', { visible: true, collapsed: false })
+const returned = panelsIn(back, before.region).find((p) => p.id === 'preview')
+check('a hidden panel can be added back, opened up, where it was', !!returned && !returned.collapsed && returned.order === before.order)
 
 // ---- drag and drop placement ----------------------------------------------
 const dropped = placePanel(base(), 'chat', 'left', 0)
