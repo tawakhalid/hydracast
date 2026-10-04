@@ -10,7 +10,7 @@
  * travels with it.
  */
 import type { Scene, SceneSource, SceneTransition, StudioConfig } from './studio'
-import { ensureSceneList, ensureTransition, rescaleStudio, uniqueName } from './studio'
+import { addStinger, ensureSceneList, ensureTransition, rescaleStudio, uniqueName } from './studio'
 import { isVaultPath } from './site'
 
 export const PACK_FORMAT = 'hydracast-pack'
@@ -236,5 +236,9 @@ export function installPack(
     // A stinger that lost its video is not a transition worth switching to.
     if (pack.transition.kind !== 'stinger' || path) transition = { ...pack.transition, path }
   }
-  return { ...studio, scenes: [...studio.scenes, ...fitted], transition }
+  const next = { ...studio, scenes: [...studio.scenes, ...fitted], transition }
+  // The pack's stinger is remembered under the pack's name whether or not it
+  // was switched to, so it can be chosen later.
+  const stinger = pack.transition?.kind === 'stinger' ? local(pack.transition.path) : ''
+  return stinger ? addStinger(next, { ...pack.transition!, path: stinger }, pack.name) : next
 }

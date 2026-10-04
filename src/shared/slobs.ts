@@ -26,6 +26,7 @@ import type {
   StudioConfig
 } from './studio'
 import {
+  addStinger,
   addCollectionWith,
   rescaleStudio,
   COMMON_DEFAULTS,
@@ -765,5 +766,7 @@ export function applySlobsImport(
     next = { ...next, audio: { ...next.audio, channels: [...have, ...fresh] } }
   }
   if (choices.transition && result.transition) next = { ...next, transition: result.transition }
+  // Its stinger is remembered either way, to be chosen later.
+  if (result.transition?.kind === 'stinger') next = addStinger(next, result.transition, result.name)
   return next
 }

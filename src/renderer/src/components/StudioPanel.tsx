@@ -27,6 +27,10 @@ import {
   MAX_DELAY_MS,
   MAX_TRANSITION_MS,
   TRANSITIONS,
+  forgetStinger,
+  keepStinger,
+  renameStinger,
+  pickStinger,
   moveScene,
   moveSource,
   newAudioChannel,
@@ -712,7 +716,13 @@ export default function StudioPanel({
   // The transition is how scenes change on air, so it is not part of the draft.
   const transition = studio.transition
   const setTransition = (change: Partial<SceneTransition>): void =>
-    onChange({ ...studio, transition: { ...transition, ...change } })
+    onChange(keepStinger({ ...studio, transition: { ...transition, ...change } }))
+  /** The remembered stinger in use, if the transition is one. */
+  const stinger = transition.kind === 'stinger' ? studio.stingers.find((s) => s.path === transition.path) : undefined
+  const addStingerVideo = async (): Promise<void> => {
+    const [picked] = await window.hydracast.pickFiles('media', false)
+    if (picked) setTransition({ kind: 'stinger', path: picked })
+  }
 
   /* ---------------- drag and drop ---------------- */
 
@@ -838,34 +848,55 @@ export default function StudioPanel({
             <span>Transition</span>
             <select
               className="input sm"
-              value={transition.kind}
-              onChange={(e) => setTransition({ kind: e.target.value as SceneTransition['kind'] })}
+              value={transition.kind !== 'stinger' ? transition.kind : stinger ? `stinger:${stinger.path}` : 'stinger'}
+              onChange={(e) => {
+                const value = e.target.value
+                if (value === 'stinger') void addStingerVideo()
+                else if (value.startsWith('stinger:')) onChange(pickStinger(studio, value.slice(8)))
+                else setTransition({ kind: value as SceneTransition['kind'] })
+              }}
             >
-              {TRANSITIONS.map((t) => (
+              {TRANSITIONS.filter((t) => t.value !== 'stinger').map((t) => (
                 <option key={t.value} value={t.value}>
                   {t.label}
                 </option>
               ))}
+              {studio.stingers.length > 0 && (
+                <optgroup label="Saved stingers">
+                  {studio.stingers.map((s) => (
+                    <option key={s.path} value={`stinger:${s.path}`}>
+                      {s.name}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              <option value="stinger">Add a stinger video...</option>
             </select>
           </label>
           {transition.kind === 'stinger' ? (
             <>
-              <button
-                className="btn sm ghost studio-foot-file"
-                title={transition.path || 'Choose the stinger video - WebM keeps its transparency'}
-                onClick={async () => {
-                  const [picked] = await window.hydracast.pickFiles('media', false)
-                  if (picked) setTransition({ path: picked })
-                }}
-              >
-                {transition.path ? transition.path.split(/[\\/]/).pop() : 'Choose video...'}
-              </button>
+              {stinger ? (
+                <input
+                  className="input sm studio-stinger-name"
+                  value={stinger.name}
+                  title={`The name this stinger is saved under - ${stinger.path}`}
+                  onChange={(e) => onChange(renameStinger(studio, stinger.path, e.target.value))}
+                />
+              ) : (
+                <button
+                  className="btn sm ghost studio-foot-file"
+                  title="Choose the stinger video - WebM keeps its transparency"
+                  onClick={() => void addStingerVideo()}
+                >
+                  Choose video...
+                </button>
+              )}
               <button
                 className="btn sm ghost"
-                title="Stop using this stinger - scenes change with a cut"
-                onClick={() => setTransition({ kind: 'cut', path: '' })}
+                title="Take this stinger off the saved list - scenes change with a cut. To keep it and use something else, just pick another transition."
+                onClick={() => onChange(forgetStinger({ ...studio, transition: { ...transition, kind: 'cut' } }, transition.path))}
               >
-                Remove
+                Forget
               </button>
               <label title="How far into the video the scene underneath changes">
                 <span>Cut at, ms</span>

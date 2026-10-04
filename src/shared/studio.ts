@@ -228,6 +228,19 @@ export interface SceneTransition {
   monitor: AudioMonitor
 }
 
+/**
+ * A stinger the studio has come across - from a pack, an import or a file
+ * picked by hand - kept so it can be chosen again by name after another
+ * transition has taken its place.
+ */
+export interface SavedStinger {
+  name: string
+  path: string
+  cutMs: number
+  volume: number
+  monitor: AudioMonitor
+}
+
 export const DEFAULT_TRANSITION: SceneTransition = {
   kind: 'cut',
   durationMs: 400,
@@ -768,6 +781,8 @@ export interface StudioConfig {
   collections: SceneCollection[]
   /** Played whenever the scene on air changes. */
   transition: SceneTransition
+  /** Every stinger met so far, whether or not it is the one in use. */
+  stingers: SavedStinger[]
   audio: {
     /** Every activated device, in the order the mixer lists them. */
     channels: AudioChannel[]
@@ -864,6 +879,7 @@ export const DEFAULT_STUDIO: StudioConfig = {
   collection: { id: 'collection-main', name: 'Scenes' },
   collections: [],
   transition: { ...DEFAULT_TRANSITION },
+  stingers: [],
   audio: {
     channels: [newAudioChannel('desktop', 'output', { id: '', name: 'Desktop audio' })]
   }
@@ -1151,7 +1167,9 @@ export function ensureStudio(
       }
     : null
 
-  return {
+  // Whatever stinger the transition names is kept, including the one left
+  // behind by a studio saved before stingers were remembered.
+  return keepStinger({
     enabled: raw?.enabled ?? enabledDefault,
     width: even(clamp(num(raw?.width, base.width), 160, 3840)),
     height: even(clamp(num(raw?.height, base.height), 90, 3840)),
@@ -1167,8 +1185,9 @@ export function ensureStudio(
     draft,
     ...ensureCollections(raw),
     transition: ensureTransition(raw?.transition),
+    stingers: ensureStingers(raw?.stingers),
     audio: { channels: ensureChannels(raw?.audio, lifted) }
-  }
+  })
 }
 
 function ensureCollections(
@@ -1318,6 +1337,64 @@ export function ensureTransition(raw: Partial<SceneTransition> | undefined): Sce
     volume: clamp(num(raw?.volume, base.volume), 0, 1),
     monitor: raw?.monitor === 'monitor' || raw?.monitor === 'both' ? raw.monitor : 'off'
   }
+}
+
+function ensureStingers(raw: unknown): SavedStinger[] {
+  const out: SavedStinger[] = []
+  for (const item of Array.isArray(raw) ? raw : []) {
+    const path = typeof item?.path === 'string' ? item.path : ''
+    if (!path || out.some((s) => s.path === path)) continue
+    const { cutMs, volume, monitor } = ensureTransition(item)
+    out.push({ name: (typeof item.name === 'string' && item.name.trim()) || stingerName(path), path, cutMs, volume, monitor })
+  }
+  return out
+}
+
+const stingerName = (file: string): string => (file.split(/[\\/]/).pop() ?? '').replace(/\.[^.]+$/, '') || 'Stinger'
+
+/**
+ * Remembers a stinger. One already known keeps its name and takes the new
+ * settings; a new one is named after where it came from, or after its file.
+ */
+export function addStinger(
+  studio: StudioConfig,
+  stinger: Pick<SceneTransition, 'path' | 'cutMs' | 'volume' | 'monitor'>,
+  name?: string
+): StudioConfig {
+  if (!stinger.path) return studio
+  const { path, cutMs, volume, monitor } = stinger
+  const known = studio.stingers.find((s) => s.path === path)
+  if (known) {
+    if (known.cutMs === cutMs && known.volume === volume && known.monitor === monitor) return studio
+    return { ...studio, stingers: studio.stingers.map((s) => (s === known ? { ...s, cutMs, volume, monitor } : s)) }
+  }
+  const named = uniqueName(name?.trim() || stingerName(path), studio.stingers.map((s) => s.name), 'Stinger')
+  return { ...studio, stingers: [...studio.stingers, { name: named, path, cutMs, volume, monitor }] }
+}
+
+/** Remembers the stinger the transition names, and keeps its saved settings in step. */
+export function keepStinger(studio: StudioConfig, name?: string): StudioConfig {
+  return addStinger(studio, studio.transition, name)
+}
+
+/** Switches to a remembered stinger, with the settings it was left with. */
+export function pickStinger(studio: StudioConfig, path: string): StudioConfig {
+  const saved = studio.stingers.find((s) => s.path === path)
+  if (!saved) return studio
+  const { cutMs, volume, monitor } = saved
+  return { ...studio, transition: { ...studio.transition, kind: 'stinger', path, cutMs, volume, monitor } }
+}
+
+export function renameStinger(studio: StudioConfig, path: string, name: string): StudioConfig {
+  return { ...studio, stingers: studio.stingers.map((s) => (s.path === path ? { ...s, name } : s)) }
+}
+
+/** Forgets a stinger. If it was the one in use, scenes change with a cut. */
+export function forgetStinger(studio: StudioConfig, path: string): StudioConfig {
+  const stingers = studio.stingers.filter((s) => s.path !== path)
+  if (studio.transition.path !== path) return { ...studio, stingers }
+  const kind = studio.transition.kind === 'stinger' ? 'cut' : studio.transition.kind
+  return { ...studio, stingers, transition: { ...studio.transition, kind, path: '' } }
 }
 
 /** Fills a set of scenes in on its own, for scenes arriving from a pack. */

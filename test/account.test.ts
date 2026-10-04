@@ -16,7 +16,7 @@ import type { Holder, KeySeal } from '../src/main/vault'
 import { buildPack, installPack, readPack } from '../src/shared/pack'
 import type { Pack } from '../src/shared/pack'
 import { isVaultPath, parseVaultPath, vaultPath } from '../src/shared/site'
-import { addSource, DEFAULT_STUDIO } from '../src/shared/studio'
+import { addSource, DEFAULT_STUDIO, ensureStudio, forgetStinger, keepStinger, pickStinger } from '../src/shared/studio'
 import type { SceneSource } from '../src/shared/studio'
 
 let failures = 0
@@ -146,7 +146,23 @@ void (async () => {
   check('an installed library pack points its sources at the vault', logo.path === paths.a1)
   const stung = { ...pack, transition: { kind: 'stinger' as const, durationMs: 400, path: 'asset:a1', cutMs: 650, volume: 0.8, monitor: 'both' as const } }
   const oldSting = { ...structuredClone(DEFAULT_STUDIO), transition: { kind: 'stinger' as const, durationMs: 300, path: 'C:\\old\\sting.webm', cutMs: 1000, volume: 1, monitor: 'off' as const } }
-  const swapped = installPack(oldSting, stung, paths, () => `id-${++n}`, true).transition
+  const swappedStudio = installPack(ensureStudio(oldSting, true), stung, paths, () => `id-${++n}`, true)
+  const swapped = swappedStudio.transition
+
+  // ---- stingers are remembered -------------------------------------------------
+  const names = swappedStudio.stingers.map((x) => x.name).join('|')
+  check('the stinger that was replaced is still on the saved list, beside the new one under its pack\'s name', names === `sting|${pack.name}`, names)
+  const backAgain = pickStinger(swappedStudio, 'C:\\old\\sting.webm').transition
+  check('and can be chosen again with the settings it had', backAgain.kind === 'stinger' && backAgain.path === 'C:\\old\\sting.webm' && backAgain.cutMs === 1000 && backAgain.monitor === 'off')
+  const passedOver = installPack(ensureStudio(oldSting, true), stung, paths, () => `id-${++n}`, false)
+  check('a pack\'s stinger is saved even when it was not switched to', passedOver.transition.path === 'C:\\old\\sting.webm' && passedOver.stingers.some((x) => x.path === paths.a1))
+  const tuned = keepStinger({ ...swappedStudio, transition: { ...swapped, cutMs: 900 } })
+  check('changing a stinger\'s settings changes what is saved, without a second entry', tuned.stingers.length === 2 && tuned.stingers.find((x) => x.path === paths.a1)?.cutMs === 900)
+  const faded = ensureStudio({ ...swappedStudio, transition: { ...swapped, kind: 'fade' } }, true)
+  check('switching to a plain transition forgets nothing', faded.stingers.length === 2)
+  const forgotten = forgetStinger(swappedStudio, paths.a1)
+  check('forgetting the stinger in use leaves a cut and takes it off the list', forgotten.transition.kind === 'cut' && forgotten.stingers.length === 1 && ensureStudio(forgotten, true).stingers.length === 1)
+  check('a studio saved before stingers were remembered keeps the one it still names', ensureStudio({ transition: { kind: 'slide-left', path: 'D:\\x\\neon.webm' } } as never, true).stingers[0]?.name === 'neon')
   check('a library pack with a stinger replaces the one in use', swapped.path === paths.a1 && swapped.cutMs === 650 && swapped.monitor === 'both')
   let mixed = addSource(installed, installed.scenes[1].id, { ...logo, id: 'own', name: 'Mine', path: 'C:\\art\\mine.png' })
   mixed = { ...mixed, transition: { kind: 'stinger', durationMs: 400, path: vaultPath(PACK, 'a9', 's.webm'), cutMs: 500 } }
