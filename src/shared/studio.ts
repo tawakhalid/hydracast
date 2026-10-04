@@ -212,7 +212,7 @@ export const TRANSITIONS: { value: TransitionKind; label: string }[] = [
   { value: 'slide-up', label: 'Slide up' },
   { value: 'slide-down', label: 'Slide down' },
   { value: 'zoom', label: 'Zoom' },
-  { value: 'stinger', label: 'Stinger video' }
+  { value: 'stinger', label: 'Stinger' }
 ]
 
 export interface SceneTransition {
@@ -1383,10 +1383,6 @@ export function pickStinger(studio: StudioConfig, path: string): StudioConfig {
   if (!saved) return studio
   const { cutMs, volume, monitor } = saved
   return { ...studio, transition: { ...studio.transition, kind: 'stinger', path, cutMs, volume, monitor } }
-}
-
-export function renameStinger(studio: StudioConfig, path: string, name: string): StudioConfig {
-  return { ...studio, stingers: studio.stingers.map((s) => (s.path === path ? { ...s, name } : s)) }
 }
 
 /** Forgets a stinger. If it was the one in use, scenes change with a cut. */

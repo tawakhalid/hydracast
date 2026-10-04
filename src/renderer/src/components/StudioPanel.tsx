@@ -29,7 +29,6 @@ import {
   TRANSITIONS,
   forgetStinger,
   keepStinger,
-  renameStinger,
   pickStinger,
   moveScene,
   moveSource,
@@ -719,6 +718,7 @@ export default function StudioPanel({
     onChange(keepStinger({ ...studio, transition: { ...transition, ...change } }))
   /** The remembered stinger in use, if the transition is one. */
   const stinger = transition.kind === 'stinger' ? studio.stingers.find((s) => s.path === transition.path) : undefined
+  const ADD_STINGER = ':add'
   const addStingerVideo = async (): Promise<void> => {
     const [picked] = await window.hydracast.pickFiles('media', false)
     if (picked) setTransition({ kind: 'stinger', path: picked })
@@ -848,56 +848,46 @@ export default function StudioPanel({
             <span>Transition</span>
             <select
               className="input sm"
-              value={transition.kind !== 'stinger' ? transition.kind : stinger ? `stinger:${stinger.path}` : 'stinger'}
-              onChange={(e) => {
-                const value = e.target.value
-                if (value === 'stinger') void addStingerVideo()
-                else if (value.startsWith('stinger:')) onChange(pickStinger(studio, value.slice(8)))
-                else setTransition({ kind: value as SceneTransition['kind'] })
-              }}
+              value={transition.kind}
+              onChange={(e) => setTransition({ kind: e.target.value as SceneTransition['kind'] })}
             >
-              {TRANSITIONS.filter((t) => t.value !== 'stinger').map((t) => (
+              {TRANSITIONS.map((t) => (
                 <option key={t.value} value={t.value}>
                   {t.label}
                 </option>
               ))}
-              {studio.stingers.length > 0 && (
-                <optgroup label="Saved stingers">
-                  {studio.stingers.map((s) => (
-                    <option key={s.path} value={`stinger:${s.path}`}>
-                      {s.name}
-                    </option>
-                  ))}
-                </optgroup>
-              )}
-              <option value="stinger">Add a stinger video...</option>
             </select>
           </label>
           {transition.kind === 'stinger' ? (
             <>
-              {stinger ? (
-                <input
-                  className="input sm studio-stinger-name"
-                  value={stinger.name}
-                  title={`The name this stinger is saved under - ${stinger.path}`}
-                  onChange={(e) => onChange(renameStinger(studio, stinger.path, e.target.value))}
-                />
-              ) : (
-                <button
-                  className="btn sm ghost studio-foot-file"
-                  title="Choose the stinger video - WebM keeps its transparency"
-                  onClick={() => void addStingerVideo()}
+              <label title="Every stinger you have used is kept here. WebM keeps its transparency.">
+                <span>Stinger</span>
+                <select
+                  className="input sm studio-stinger-pick"
+                  value={stinger?.path ?? ''}
+                  onChange={(e) => {
+                    if (e.target.value === ADD_STINGER) void addStingerVideo()
+                    else if (e.target.value) onChange(pickStinger(studio, e.target.value))
+                  }}
                 >
-                  Choose video...
+                  {!stinger && <option value="">Choose one...</option>}
+                  {studio.stingers.map((s) => (
+                    <option key={s.path} value={s.path}>
+                      {s.name}
+                    </option>
+                  ))}
+                  <option value={ADD_STINGER}>Add a stinger video...</option>
+                </select>
+              </label>
+              {stinger && (
+                <button
+                  className="btn sm ghost"
+                  title="Take this stinger off the saved list. To keep it and use something else, just pick another."
+                  onClick={() => onChange({ ...forgetStinger(studio, stinger.path), transition: { ...transition, path: '' } })}
+                >
+                  Forget
                 </button>
               )}
-              <button
-                className="btn sm ghost"
-                title="Take this stinger off the saved list - scenes change with a cut. To keep it and use something else, just pick another transition."
-                onClick={() => onChange(forgetStinger({ ...studio, transition: { ...transition, kind: 'cut' } }, transition.path))}
-              >
-                Forget
-              </button>
               <label title="How far into the video the scene underneath changes">
                 <span>Cut at, ms</span>
                 <input
