@@ -68,7 +68,13 @@ const ICONS = {
   tag: '<path d="M12.6 2.6A2 2 0 0 0 11.2 2H4a2 2 0 0 0-2 2v7.2a2 2 0 0 0 .6 1.4l8.7 8.7a2.4 2.4 0 0 0 3.4 0l6.6-6.6a2.4 2.4 0 0 0 0-3.4Z"/><circle cx="7.5" cy="7.5" r="1.5"/>',
   sound: '<path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14"/>',
   key: '<circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3"/>',
-  globe: '<circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10Z"/>'
+  globe: '<circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10Z"/>',
+  smile: '<circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><path d="M9 9h.01M15 9h.01"/>',
+  sticker: '<path d="M15.5 3H5a2 2 0 0 0-2 2v14c0 1.1.9 2 2 2h14a2 2 0 0 0 2-2V8.5L15.5 3Z"/><path d="M15 3v4a2 2 0 0 0 2 2h4"/><path d="M8 13s1.2 2 4 2 4-2 4-2"/>',
+  image: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/>',
+  panel: '<rect x="3" y="3" width="18" height="7" rx="1.5"/><rect x="3" y="14" width="18" height="7" rx="1.5"/>',
+  heart: '<path d="M19 14c1.5-1.5 3-3.2 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.8 0-3 .5-4.5 2-1.5-1.5-2.7-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4 3 5.5l7 7Z"/>',
+  users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8"/>'
 } as const
 
 export type IconName = keyof typeof ICONS
@@ -149,7 +155,7 @@ export function page(
       <div class="foot">
         <div class="about">
           <a class="brand" href="/"><img src="/logo.png" width="28" height="28" alt="" /><span>Hydracast</span></a>
-          <p>One stream in, every platform out. A free studio for Windows, and a library of packs made by streamers.</p>
+          <p>From the community, to the community. A free studio for Windows, and a library of packs made and checked by the streamers who use it.</p>
         </div>
         <div>
           <b>Hydracast</b>
@@ -170,7 +176,7 @@ export function page(
           <a href="/orders">Sales and orders</a>
         </div>
       </div>
-      <p class="small">Packs are made by their creators, not by Hydracast. Every pack is looked at before it is listed.</p>
+      <p class="small">Packs are made by their creators in the community, not by Hydracast. Every pack is looked at by a person before it is listed.</p>
     </footer>
   </body>
 </html>`
@@ -255,6 +261,7 @@ nav.primary a:hover { color: var(--text); background: rgba(255,255,255,.05); }
 .cat:hover { color: var(--text); border-color: var(--stroke-2); }
 .cat.on { color: #fff; background: linear-gradient(var(--panel-2), var(--panel-2)) padding-box, var(--brand) border-box; border-color: transparent; box-shadow: 0 6px 22px -10px rgba(139,108,255,.8); }
 .cat .n { color: var(--faint); font-size: 12px; font-weight: 700; }
+.cats .sep { flex-shrink: 0; width: 1px; margin: 6px 4px; background: var(--stroke-2); }
 
 /* forms and buttons */
 input, select, textarea { width: 100%; padding: 11px 13px; border-radius: 11px; border: 1px solid var(--stroke); background: rgba(0,0,0,.28); color: var(--text); font: inherit; }
@@ -379,6 +386,21 @@ form.stack { display: grid; gap: 14px; max-width: 560px; align-content: start; }
 .piece .ic { width: 40px; height: 40px; border-radius: 11px; display: grid; place-items: center; background: var(--panel-3); color: #c9bcff; flex-shrink: 0; }
 .piece b { display: block; font-size: 14px; }
 .piece small { display: block; color: var(--faint); font-size: 12px; }
+.creator small { display: block; color: var(--faint); font-size: 12px; }
+.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
+.art { display: flex; flex-direction: column; border-radius: 14px; overflow: hidden; background: var(--panel); border: 1px solid var(--stroke); transition: border-color .15s ease, transform .15s ease; }
+.art:hover { border-color: rgba(139,108,255,.6); transform: translateY(-2px); }
+.art .pic { display: grid; place-items: center; aspect-ratio: 16 / 10; padding: 10px;
+  background: repeating-conic-gradient(#171b2e 0% 25%, #12152a 0% 50%) 50% / 18px 18px; }
+.art .pic img { max-width: 100%; max-height: 100%; object-fit: contain; }
+.art.small .pic img { width: 56px; height: 56px; image-rendering: auto; }
+.art .cap { padding: 8px 10px; font-size: 12px; color: var(--faint); }
+.art .cap b { display: block; color: var(--text); font-size: 13px; }
+.kindpick { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+.kindpick label { display: flex; align-items: center; gap: 8px; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--stroke); background: rgba(255,255,255,.02); color: var(--text); font-weight: 600; cursor: pointer; }
+.kindpick input { width: auto; accent-color: var(--accent); }
+fieldset { border: 0; padding: 0; margin: 0; display: grid; gap: 8px; }
+legend { font-size: 13px; font-weight: 600; color: var(--dim); margin-bottom: 7px; padding: 0; }
 .desc { white-space: pre-wrap; color: var(--dim); margin: 0; font-size: 15px; }
 .facts { display: grid; grid-template-columns: auto 1fr; gap: 10px 18px; margin: 0; font-size: 14px; }
 .facts dt { color: var(--faint); }
@@ -428,6 +450,27 @@ video.shot { display: block; }
 .tile span { color: var(--faint); font-size: 13px; }
 .tile.theme { --glow: rgba(155,107,255,.45); } .tile.overlay { --glow: rgba(79,124,255,.45); } .tile.alerts { --glow: rgba(255,92,122,.4); }
 .tile.transition { --glow: rgba(20,227,165,.38); } .tile.scene { --glow: rgba(251,191,36,.35); }
+.tile.emotes { --glow: rgba(255,209,102,.38); } .tile.stickers { --glow: rgba(255,95,183,.4); }
+.tile.banners { --glow: rgba(34,227,255,.38); } .tile.panels { --glow: rgba(178,107,255,.42); }
+.shelf h2 small { font-size: 14px; font-weight: 500; color: var(--faint); letter-spacing: 0; margin-left: 4px; }
+.community { margin-top: 56px; padding: 36px; border-radius: 24px; border: 1px solid var(--stroke);
+  background: radial-gradient(600px 300px at 100% 0%, rgba(20,227,165,.14), transparent 70%), radial-gradient(700px 320px at 0% 100%, rgba(155,107,255,.22), transparent 70%), var(--bg-2); }
+.community .intro { max-width: 720px; }
+.community h2 { font-size: 34px; margin: 0 0 12px; letter-spacing: -.03em; }
+.community .intro p { color: var(--dim); font-size: 16px; margin: 0 0 26px; }
+.pillars { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+.pillar { padding: 20px; border-radius: 18px; background: rgba(255,255,255,.03); border: 1px solid var(--stroke); }
+.pillar .ic { width: 44px; height: 44px; border-radius: 12px; display: grid; place-items: center; margin-bottom: 14px; background: rgba(139,108,255,.16); color: #c3b2ff; }
+.pillar b { display: block; font-size: 16px; margin-bottom: 6px; }
+.pillar span:last-child { color: var(--dim); font-size: 14px; }
+.creators { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 26px; padding-top: 22px; border-top: 1px solid var(--stroke); }
+.creators .label { display: inline-flex; align-items: center; gap: 8px; color: var(--faint); font-size: 13px; font-weight: 650; margin-right: 6px; }
+.maker { display: inline-flex; align-items: center; gap: 10px; padding: 6px 14px 6px 6px; border-radius: 40px; background: var(--panel); border: 1px solid var(--stroke); }
+.maker:hover { border-color: var(--stroke-2); }
+.maker b { display: block; font-size: 14px; line-height: 1.2; }
+.maker small { color: var(--faint); font-size: 12px; }
+.maker.join { border-style: dashed; }
+.maker.join .initial { background: transparent; border: 1px dashed var(--stroke-2); color: var(--dim); }
 .features { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 16px; }
 .feature { padding: 22px; border-radius: 18px; background: var(--panel); border: 1px solid var(--stroke); }
 .feature .ic { width: 44px; height: 44px; border-radius: 12px; display: grid; place-items: center; margin-bottom: 14px; background: var(--brand); color: #fff; box-shadow: 0 10px 26px -10px rgba(110,108,255,.9); }

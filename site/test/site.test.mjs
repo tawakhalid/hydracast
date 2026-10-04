@@ -58,7 +58,7 @@ const mf = new Miniflare({
 })
 
 let db = await mf.getD1Database('DB')
-const schema = ['0001_init.sql', '0002_shop.sql', '0003_preview_video.sql', '0004_saved_packs.sql'].map((f) => fs.readFileSync(path.join(here, '..', 'migrations', f), 'utf-8')).join(';')
+const schema = ['0001_init.sql', '0002_shop.sql', '0003_preview_video.sql', '0004_saved_packs.sql', '0005_kinds_and_graphics.sql'].map((f) => fs.readFileSync(path.join(here, '..', 'migrations', f), 'utf-8')).join(';')
 for (const statement of schema.replace(/--.*$/gm, '').split(';').map((s) => s.trim()).filter(Boolean)) {
   await db.prepare(statement).run()
 }
@@ -325,6 +325,63 @@ try {
   }
   const css = visitorView.match(/href="(\/style\.css\?v=\w+)"/)?.[1]
   check('the stylesheet is linked by version', !!css && (await visitor.get(css)).status === 200)
+
+  // ---- the community ------------------------------------------------------------
+  const front2 = await (await visitor.get('/')).text()
+  check('the landing page says who it is from and for', front2.includes('From the community, <span class="grad">to the community</span>'))
+  check('and names the creators in it', front2.includes(`href="/u/${await ada.userId()}"`) && front2.includes('Publish your first pack'))
+  check('it groups kinds for the stream and for a channel page', front2.includes('For your stream') && front2.includes('For your channel page') && front2.includes('href="/packs?category=emotes"'))
+
+  // ---- several kinds, and channel graphics ------------------------------------
+  // Just enough of a PNG for its size to be read.
+  const pngOf = (w, h) => {
+    const b = new Uint8Array(40)
+    b.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52])
+    new DataView(b.buffer).setUint32(16, w)
+    new DataView(b.buffer).setUint32(20, h)
+    return b
+  }
+  const kindsForm = (kinds, extra = {}) => {
+    const form = uploadForm(extra.pack ?? makePack({ name: 'Glow Theme' }))
+    form.delete('category')
+    for (const k of kinds) form.append('category', k)
+    if (extra.noPack) form.delete('pack')
+    for (const [name, bytes] of extra.graphics ?? []) form.append('graphics', new File([bytes], name, { type: 'image/png' }))
+    if (extra.name) form.set('name', extra.name)
+    return form
+  }
+  const themed = await ada.post('/upload', kindsForm(['theme', 'alerts', 'transition', 'emotes'], { graphics: [['hype.png', pngOf(112, 112)], ['banner.png', pngOf(1200, 480)]] }))
+  const themePath = (themed.headers.get('location') ?? '').split('?')[0]
+  await tess.post(`/admin${themePath}`, { decision: 'approved' })
+  const themeRow = await db.prepare('SELECT category, categories, graphics, has_pack FROM packs WHERE id = ?').bind(themePath.split('/').pop()).first()
+  check('a pack keeps every kind ticked, the first as its main one', themeRow.category === 'theme' && JSON.parse(themeRow.categories).join() === 'theme,alerts,transition,emotes' && themeRow.has_pack === 1)
+  check('it is listed under each of them', (await Promise.all(['theme', 'alerts', 'transition', 'emotes'].map(async (k) => (await (await visitor.get(`/packs?category=${k}`)).text()).includes(themePath)))).every(Boolean))
+  check('and not under the others', !(await (await visitor.get('/packs?category=panels')).text()).includes(themePath))
+  const themeArt = JSON.parse(themeRow.graphics)
+  check('its pictures are labelled by their size', themeArt.length === 2 && themeArt[0].use === 'Emote' && themeArt[1].use === 'Twitch profile banner' && themeArt[0].width === 112)
+  const themePage = await (await visitor.get(themePath)).text()
+  check('its page shows every kind and the pictures', themePage.includes('href="/packs?category=emotes"') && themePage.includes(`${themePath}/graphics/0`) && themePage.includes('For your channel page'))
+  check('and still offers the scenes for the library', themePage.includes('Add to library - free') && themePage.includes(`${themePath}/download`))
+  const zipped = await visitor.get(`${themePath}/graphics`)
+  const zipBytes = new Uint8Array(await zipped.arrayBuffer())
+  const zipText = new TextDecoder().decode(zipBytes)
+  check('the pictures come as one zip, sorted by what they are for', zipped.status === 200 && zipped.headers.get('content-type') === 'application/zip' && zipBytes[0] === 0x50 && zipBytes[1] === 0x4b && zipText.includes('Emote/hype.png') && zipText.includes('Twitch profile banner/banner.png'))
+  check('or one at a time, as the image it is', (await visitor.get(`${themePath}/graphics/1`)).headers.get('content-type') === 'image/png' && (await visitor.get(`${themePath}/graphics/7`)).status === 404)
+
+  const emotes = await ada.post('/upload', kindsForm(['emotes', 'stickers'], { noPack: true, name: 'Neon <b>emotes</b>', graphics: [['gg.png', pngOf(112, 112)], ['star.png', pngOf(512, 512)]] }))
+  const emotesPath = (emotes.headers.get('location') ?? '').split('?')[0]
+  check('pictures alone can be published, named by hand', emotes.status === 303 && (await db.prepare('SELECT name, has_pack FROM packs WHERE id = ?').bind(emotesPath.split('/').pop()).first()).has_pack === 0)
+  await tess.post(`/admin${emotesPath}`, { decision: 'approved' })
+  const emotesPage = await (await visitor.get(emotesPath)).text()
+  check('their page offers the pictures, not a library', emotesPage.includes(`${emotesPath}/graphics`) && !emotesPage.includes('Add to library'))
+  check('and the hand-typed name is shown as text', emotesPage.includes('Neon &lt;b&gt;emotes'))
+  check('there is no scene file to download', (await visitor.get(`${emotesPath}/download`)).status === 404)
+  check('nor can they go in the app library', (await keeper.post(`${emotesPath}/save`, {})).headers.get('location') === emotesPath)
+  check('a file that is not a picture is refused', (await (await ada.post('/upload', kindsForm(['emotes'], { noPack: true, name: 'Bad', graphics: [['evil.png', new TextEncoder().encode('<svg onload=alert(1)>' + ' '.repeat(40))]] }))).text()).includes('not a PNG, JPEG, GIF or WebP'))
+  check('nothing at all is refused', (await (await ada.post('/upload', kindsForm(['emotes'], { noPack: true, name: 'Empty' }))).text()).includes('Choose a scene pack, channel graphics, or both'))
+  await ada.post(`${emotesPath}/delete`, {})
+  await ada.post(`${themePath}/delete`, {})
+  check('deleting takes the pictures with it', (await (await mf.getR2Bucket('PACKS')).list({ prefix: 'graphics/' })).objects.length === 0)
 
   // ---- preview videos --------------------------------------------------------
   // The start of a WebM file, then enough after it to ask for parts of.

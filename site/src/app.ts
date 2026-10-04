@@ -242,10 +242,11 @@ export async function appApi(request: Request, env: Env, path: string): Promise<
       `SELECT packs.id, packs.owner_id, packs.name, packs.description, packs.category, packs.bytes,
               packs.price_cents, packs.status, users.name AS owner_name
        FROM packs JOIN users ON users.id = packs.owner_id
-       WHERE packs.owner_id = ?1
+       WHERE packs.has_pack = 1 AND (
+             packs.owner_id = ?1
           OR packs.id IN (SELECT pack_id FROM purchases WHERE user_id = ?1 AND status = 'paid')
           OR (packs.status = 'approved' AND packs.price_cents = 0
-              AND packs.id IN (SELECT pack_id FROM saved_packs WHERE user_id = ?1))
+              AND packs.id IN (SELECT pack_id FROM saved_packs WHERE user_id = ?1)))
        ORDER BY packs.created_at DESC LIMIT 500`
     )
       .bind(user.id)

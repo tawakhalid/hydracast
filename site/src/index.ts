@@ -36,6 +36,8 @@ import { captureOrder, createOrder, currencyOf, money, parsePrice, salesOpen, se
 import type { IconName, Safe, Viewer } from './html'
 import { count, html, icon, megabytes, page, redirect, respond, STYLE } from './html'
 import { FAVICON_ICO, ICON_PNG, LOGO_PNG, TOUCH_PNG } from './icons'
+import type { Graphic } from './graphics'
+import { imageInfo, MAX_GRAPHIC_BYTES, MAX_GRAPHICS, safeName, useOf, zip } from './graphics'
 
 export interface Env {
   DB: D1Database
@@ -63,20 +65,36 @@ export interface Env {
   DOWNLOAD_URL?: string
 }
 
+/**
+ * The kinds a product can be. One product is often several at once - a full
+ * theme is also scenes, alerts and a transition - and is listed under each.
+ */
 const CATEGORIES: Record<string, string> = {
   theme: 'Full themes',
   overlay: 'Overlays',
   alerts: 'Alerts',
   transition: 'Transitions',
-  scene: 'Scenes'
+  scene: 'Scenes',
+  emotes: 'Emotes',
+  stickers: 'Stickers',
+  banners: 'Banners',
+  panels: 'Panels'
 }
+
+/** What goes into a stream in Hydracast, and what decorates a channel page on Twitch or Kick. */
+const STREAM_KINDS = ['theme', 'overlay', 'alerts', 'transition', 'scene']
+const CHANNEL_KINDS = ['emotes', 'stickers', 'banners', 'panels']
 
 const CATEGORY_ICONS: Record<string, IconName> = {
   theme: 'sparkles',
   overlay: 'layers',
   alerts: 'bell',
   transition: 'shuffle',
-  scene: 'monitor'
+  scene: 'monitor',
+  emotes: 'smile',
+  stickers: 'sticker',
+  banners: 'image',
+  panels: 'panel'
 }
 
 /** What each kind of pack is, in a line, for the category tiles. */
@@ -85,7 +103,17 @@ const CATEGORY_BLURBS: Record<string, string> = {
   overlay: 'Frames, labels and layouts over your game',
   alerts: 'Follows, subs, raids and bits, with sound',
   transition: 'Stingers that sweep between scenes',
-  scene: 'Starting soon, be right back and ending screens'
+  scene: 'Starting soon, be right back and ending screens',
+  emotes: 'For chat on Twitch and Kick, at every size',
+  stickers: 'Cut-outs for panels, Discord and your overlays',
+  banners: 'Profile and offline banners for your channel',
+  panels: 'The About, Schedule and Rules under your stream'
+}
+
+/** The kinds a product is listed under, the first being the one it is mostly. */
+const kindsOf = (pack: { category: string; categories?: string }): string[] => {
+  const kinds = list(pack.categories ?? '[]').filter((k) => CATEGORIES[k])
+  return kinds.length ? kinds : [pack.category]
 }
 
 /** The icon files, decoded once. */
@@ -125,6 +153,12 @@ interface PackRow {
   preview_video: string
   /** `withdrawn`: taken off sale by its creator, kept for those who bought it. */
   status: 'pending' | 'approved' | 'rejected' | 'withdrawn'
+  /** JSON: every kind it is listed under. */
+  categories: string
+  /** JSON: the channel graphics it carries. */
+  graphics: string
+  /** 0 when it is only graphics, with no scenes to add in Hydracast. */
+  has_pack: number
   price_cents: number
   reason: string
   downloads: number
@@ -136,6 +170,15 @@ interface PackRow {
 const PACK_COLUMNS = `packs.*, users.name AS owner_name, users.avatar AS owner_avatar
   FROM packs JOIN users ON users.id = packs.owner_id`
 
+const graphicKey = (id: string, n: number): string => `graphics/${id}/${n}`
+const graphicsOf = (pack: { graphics?: string }): Graphic[] => {
+  try {
+    const value = JSON.parse(pack.graphics || '[]')
+    return Array.isArray(value) ? (value as Graphic[]) : []
+  } catch {
+    return []
+  }
+}
 const fileKey = (id: string): string => `packs/${id}.${PACK_EXTENSION}`
 const previewKey = (id: string): string => `previews/${id}`
 const videoKey = (id: string): string => `previews/${id}.video`
@@ -189,7 +232,9 @@ function hostsOf(pack: Pack): string[] {
 /* ---------------------------------------------------------------- pages ---*/
 
 /** A pack as a tile: its preview with what kind it is and what it costs on top, like a shop shelf. */
-const card = (pack: PackRow): Safe => html`
+const card = (pack: PackRow): Safe => {
+  const [kind, ...more] = kindsOf(pack)
+  return html`
   <a class="card" href="/packs/${pack.id}">
     <div class="frame">
       <img class="shot" src="/packs/${pack.id}/preview" alt="" loading="lazy" />
@@ -197,8 +242,9 @@ const card = (pack: PackRow): Safe => html`
         ${pack.price_cents
           ? html`<span class="tag paid">${(pack.price_cents / 100).toFixed(2)}</span>`
           : html`<span class="tag free">Free</span>`}
-        ${pack.has_transition && pack.category !== 'transition' ? html`<span class="tag">+ Transition</span>` : ''}
-        <span class="tag kind right">${icon(CATEGORY_ICONS[pack.category] ?? 'grid', 13)} ${CATEGORIES[pack.category] ?? pack.category}</span>
+        <span class="tag kind right" title="${kindsOf(pack).map((k) => CATEGORIES[k] ?? k).join(', ')}"
+          >${icon(CATEGORY_ICONS[kind] ?? 'grid', 13)} ${CATEGORIES[kind] ?? kind}${more.length ? ` +${more.length}` : ''}</span
+        >
       </div>
       ${pack.preview_video ? html`<span class="play" title="Has a preview video">${icon('play', 14)}</span>` : ''}
     </div>
@@ -211,17 +257,19 @@ const card = (pack: PackRow): Safe => html`
     </div>
   </a>
 `
+}
 
 /** How many listed packs there are of each kind, and in all. */
 async function categoryCounts(env: Env): Promise<Record<string, number>> {
-  const { results } = await env.DB.prepare(
-    "SELECT category, COUNT(*) AS n FROM packs WHERE status = 'approved' GROUP BY category"
-  ).all<{ category: string; n: number }>()
-  const counts: Record<string, number> = { '': 0 }
-  for (const row of results) {
-    counts[row.category] = row.n
-    counts[''] += row.n
-  }
+  const [kinds, all] = await env.DB.batch<{ category: string; n: number }>([
+    env.DB.prepare(
+      `SELECT kind.value AS category, COUNT(*) AS n FROM packs, json_each(packs.categories) AS kind
+       WHERE packs.status = 'approved' GROUP BY kind.value`
+    ),
+    env.DB.prepare("SELECT '' AS category, COUNT(*) AS n FROM packs WHERE status = 'approved'")
+  ])
+  const counts: Record<string, number> = {}
+  for (const row of [...kinds.results, ...all.results]) counts[row.category] = row.n
   return counts
 }
 
@@ -230,13 +278,16 @@ const categoryBar = (active: string, counts: Record<string, number>): Safe => ht
   <div class="cats">
     <div class="inner">
       <a class="cat ${active === '' ? 'on' : ''}" href="/packs">${icon('grid', 16)} All packs <span class="n">${counts[''] ?? 0}</span></a>
-      ${Object.entries(CATEGORIES).map(
-        ([id, label]) =>
-          html`<a class="cat ${active === id ? 'on' : ''}" href="/packs?category=${id}"
-            >${icon(CATEGORY_ICONS[id], 16)} ${label} ${counts[id] ? html`<span class="n">${counts[id]}</span>` : ''}</a
-          >`
-      )}
       <a class="cat ${active === 'free' ? 'on' : ''}" href="/packs?price=free">${icon('gift', 16)} Free</a>
+      ${[STREAM_KINDS, CHANNEL_KINDS].map(
+        (group, i) => html`<span class="sep" title="${i ? 'For your channel page' : 'For your stream'}"></span>
+          ${group.map(
+            (id) =>
+              html`<a class="cat ${active === id ? 'on' : ''}" href="/packs?category=${id}"
+                >${icon(CATEGORY_ICONS[id], 16)} ${CATEGORIES[id]} ${counts[id] ? html`<span class="n">${counts[id]}</span>` : ''}</a
+              >`
+          )}`
+      )}
     </div>
   </div>
 `
@@ -258,7 +309,7 @@ async function browse(request: Request, env: Env, viewer: Viewer | null): Promis
     args.push(like, like, like)
   }
   if (CATEGORIES[category]) {
-    where.push('packs.category = ?')
+    where.push('EXISTS (SELECT 1 FROM json_each(packs.categories) WHERE json_each.value = ?)')
     args.push(category)
   }
   const { results } = await env.DB.prepare(
@@ -284,7 +335,7 @@ async function browse(request: Request, env: Env, viewer: Viewer | null): Promis
     ? 'Searched in names, descriptions and tags.'
     : kind
       ? `${CATEGORY_BLURBS[category]}. Added to your scenes in one click.`
-      : 'Overlays, alert boxes, transitions and whole themes made by streamers - added to your scenes in one click.'
+      : 'Overlays, alerts, transitions and whole themes for your stream, and emotes, banners and panels for your channel - made by streamers in the community.'
   const total = kind ? counts[category] ?? 0 : counts[''] ?? 0
   const body = html`
     <section class="banner">
@@ -330,47 +381,65 @@ const getPack = (env: Env, id: string): Promise<PackRow | null> =>
 const maySee = (pack: PackRow, viewer: Viewer | null): boolean =>
   pack.status === 'approved' || (!!viewer && (viewer.admin || viewer.id === pack.owner_id))
 
+/** Whether someone may look at a product's channel graphics one by one, or take them all. */
+const mayHaveArt = (pack: PackRow, viewer: Viewer | null, owned: boolean): boolean =>
+  maySee(pack, viewer) && (pack.price_cents === 0 || owned || !!viewer?.admin)
+
 async function packPage(env: Env, pack: PackRow, viewer: Viewer | null, notice?: string, bad = false): Promise<Response> {
   const scenes = list(pack.scenes)
   const hosts = list(pack.hosts)
+  const kinds = kindsOf(pack)
+  const art = graphicsOf(pack)
+  const hasPack = pack.has_pack !== 0
   const mine = viewer?.id === pack.owner_id
   const paid = pack.price_cents > 0
   const owned = !!viewer && (await owns(env, viewer.id, pack))
-  const saved = !!viewer && !paid && !mine && (await inLibrary(env, viewer.id, pack.id))
+  const saved = hasPack && !!viewer && !paid && !mine && (await inLibrary(env, viewer.id, pack.id))
+  const showArt = mayHaveArt(pack, viewer, owned)
   const price = money(pack.price_cents, currencyOf(env))
+  const artBytes = art.reduce((sum, g) => sum + g.bytes, 0)
   const inApp = html`In Hydracast, open <b>Account</b>, sign in, and press <b>Add to my scenes</b> next to it under <b>Library</b>.`
-  const file = html`<a class="btn wide" href="/packs/${pack.id}/download">${icon('download', 16)} Download the file - ${megabytes(pack.bytes)}</a>`
+  const file = html`<a class="btn wide" href="/packs/${pack.id}/download">${icon('download', 16)} Download the scene file - ${megabytes(pack.bytes)}</a>`
+  const artButton = (primary: boolean): Safe =>
+    html`<a class="btn ${primary ? 'primary big' : ''} wide" href="/packs/${pack.id}/graphics"
+      >${icon(primary ? 'download' : 'image', primary ? 18 : 16)} ${primary ? 'Download' : 'Channel graphics'} - ${art.length} image${art.length === 1 ? '' : 's'}, ${megabytes(artBytes)}</a
+    >`
   // A free pack can be kept in an account's library, to add from inside the
   // app, or downloaded as a file. A paid one is never handed out as a file: it
   // reaches its owners through the app, which keeps it tied to their account.
+  // Channel graphics are pictures for Twitch or Kick, so they are always files.
   const get = !paid
     ? pack.status !== 'approved' && !mine && !viewer?.admin
       ? html`<p class="hint">This pack is not listed.</p>`
-      : mine
-        ? html`<div class="owned">${icon('check', 16)} Your pack - it is in your library</div>
-            <p class="hint">${inApp}</p>
-            ${file}`
-        : saved
-          ? html`<div class="owned">${icon('check', 16)} In your library</div>
+      : !hasPack
+        ? html`${artButton(true)}
+            <p class="hint">A zip of every picture, at the sizes Twitch and Kick ask for. Upload them from your channel's settings.</p>`
+        : mine
+          ? html`<div class="owned">${icon('check', 16)} Your pack - it is in your library</div>
               <p class="hint">${inApp}</p>
-              ${file}
-              <form method="post" action="/packs/${pack.id}/unsave"><button class="link">Remove from your library</button></form>`
-          : html`${viewer
-                ? html`<form method="post" action="/packs/${pack.id}/save">
-                    <button class="primary big wide">${icon('plus', 18)} Add to library - free</button>
-                  </form>`
-                : html`<a class="btn primary big wide" href="/signin?next=${encodeURIComponent(`/packs/${pack.id}`)}">${icon('plus', 18)} Add to library - free</a>`}
-              ${file}
-              <p class="hint">
-                In your library it is one click away inside Hydracast. Or import the file: open
-                <b>Scenes &amp; sources</b> and press the down arrow at the top of <b>Scenes</b>.
-              </p>`
+              ${file} ${art.length ? artButton(false) : ''}`
+          : saved
+            ? html`<div class="owned">${icon('check', 16)} In your library</div>
+                <p class="hint">${inApp}</p>
+                ${file} ${art.length ? artButton(false) : ''}
+                <form method="post" action="/packs/${pack.id}/unsave"><button class="link">Remove from your library</button></form>`
+            : html`${viewer
+                  ? html`<form method="post" action="/packs/${pack.id}/save">
+                      <button class="primary big wide">${icon('plus', 18)} Add to library - free</button>
+                    </form>`
+                  : html`<a class="btn primary big wide" href="/signin?next=${encodeURIComponent(`/packs/${pack.id}`)}">${icon('plus', 18)} Add to library - free</a>`}
+                ${file} ${art.length ? artButton(false) : ''}
+                <p class="hint">
+                  In your library it is one click away inside Hydracast. Or import the file: open
+                  <b>Scenes &amp; sources</b> and press the down arrow at the top of <b>Scenes</b>.
+                </p>`
     : owned
       ? html`<div class="owned">${icon('check', 16)} ${mine ? 'Your pack' : 'In your library'}</div>
-          <p class="hint">
-            ${inApp} It works on up to ${MAX_DEVICES} of your PCs, and offline for ${LICENCE_DAYS} days at a time.
-          </p>
-          ${mine || viewer?.admin
+          ${hasPack
+            ? html`<p class="hint">${inApp} It works on up to ${MAX_DEVICES} of your PCs, and offline for ${LICENCE_DAYS} days at a time.</p>`
+            : ''}
+          ${art.length ? artButton(!hasPack) : ''}
+          ${hasPack && (mine || viewer?.admin)
             ? html`<a class="hint" href="/packs/${pack.id}/download"><u>Download the original file</u></a>`
             : ''}`
       : pack.status !== 'approved'
@@ -381,23 +450,30 @@ async function packPage(env: Env, pack: PackRow, viewer: Viewer | null, notice?:
                 <button class="primary big wide">${icon('tag', 18)} Buy for ${price}</button>
               </form>
               <p class="hint">
-                Paid once through PayPal. It is added to your account and used from inside Hydracast, on up
-                to ${MAX_DEVICES} of your PCs.
+                Paid once through PayPal.
+                ${hasPack
+                  ? `It is added to your account and used from inside Hydracast, on up to ${MAX_DEVICES} of your PCs.`
+                  : 'The pictures are yours to download straight after.'}
               </p>`
+  const perk = (name: IconName, title: string, text: string): Safe =>
+    html`<li><span class="ic">${icon(name, 18)}</span><span><b>${title}</b>${text}</span></li>`
   const perks = [
-    html`<li><span class="ic">${icon('zap', 18)}</span><span><b>Installs in one click</b>From your library inside Hydracast - no files to unpack.</span></li>`,
-    html`<li><span class="ic">${icon('expand', 18)}</span><span><b>Fits your canvas</b>Made at ${pack.canvas_w}x${pack.canvas_h}, scaled to yours when added.</span></li>`,
-    pack.has_transition
-      ? html`<li><span class="ic">${icon('shuffle', 18)}</span><span><b>Brings its transition</b>It replaces the one you use when you add the pack.</span></li>`
-      : '',
-    html`<li><span class="ic">${icon('shield', 18)}</span><span><b>Checked before listing</b>${hosts.length ? `Opens pages from ${hosts.join(', ')}.` : 'Uses only the files inside it.'}</span></li>`
+    hasPack ? perk('zap', 'Installs in one click', 'From your library inside Hydracast - no files to unpack.') : '',
+    hasPack ? perk('expand', 'Fits your canvas', `Made at ${pack.canvas_w}x${pack.canvas_h}, scaled to yours when added.`) : '',
+    hasPack && pack.has_transition ? perk('shuffle', 'Brings its transition', 'It replaces the one you use when you add the pack.') : '',
+    art.length ? perk('image', 'Ready for Twitch and Kick', 'Emotes, banners and panels at the sizes each platform asks for.') : '',
+    perk('shield', 'Checked by the community', hosts.length ? `Looked at before listing. Opens pages from ${hosts.join(', ')}.` : 'Looked at by a person before it was listed.')
   ]
-  const others = await env.DB.prepare(
-    `SELECT ${PACK_COLUMNS} WHERE packs.status = 'approved' AND packs.id != ?1 AND (packs.owner_id = ?2 OR packs.category = ?3)
-     ORDER BY packs.owner_id = ?2 DESC, packs.downloads DESC LIMIT 4`
-  )
-    .bind(pack.id, pack.owner_id, pack.category)
-    .all<PackRow>()
+  const [creator, others] = await env.DB.batch<{ n: number; downloads: number } | PackRow>([
+    env.DB.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(downloads), 0) AS downloads FROM packs WHERE owner_id = ? AND status = 'approved'").bind(pack.owner_id),
+    env.DB.prepare(
+      `SELECT ${PACK_COLUMNS} WHERE packs.status = 'approved' AND packs.id != ?1
+         AND (packs.owner_id = ?2 OR EXISTS (SELECT 1 FROM json_each(packs.categories) WHERE json_each.value = ?3))
+       ORDER BY packs.owner_id = ?2 DESC, packs.downloads DESC LIMIT 4`
+    ).bind(pack.id, pack.owner_id, kinds[0])
+  ])
+  const made = (creator.results[0] ?? { n: 0, downloads: 0 }) as { n: number; downloads: number }
+  const more = others.results as PackRow[]
   // Muted so it may start by itself, and with controls so the sound can be turned on.
   const shown = pack.preview_video
     ? html`<video
@@ -432,11 +508,16 @@ async function packPage(env: Env, pack: PackRow, viewer: Viewer | null, notice?:
             : ''}
         </div>`
       : ''
-  const kind = CATEGORIES[pack.category] ?? pack.category
+  const kind = CATEGORIES[kinds[0]] ?? kinds[0]
+  // The channel graphics, counted by what they are for.
+  const uses = new Map<string, number>()
+  for (const g of art) uses.set(g.use, (uses.get(g.use) ?? 0) + 1)
+  const useIcon = (use: string): IconName =>
+    /emote|badge/i.test(use) ? 'smile' : /banner/i.test(use) ? 'image' : /panel/i.test(use) ? 'panel' : 'sticker'
   const body = html`
     <nav class="crumbs">
       <a href="/packs">Packs</a> ${icon('right', 14)}
-      <a href="/packs?category=${pack.category}">${kind}</a> ${icon('right', 14)}
+      <a href="/packs?category=${kinds[0]}">${kind}</a> ${icon('right', 14)}
       <span>${pack.name}</span>
     </nav>
     <div class="detail">
@@ -445,14 +526,33 @@ async function packPage(env: Env, pack: PackRow, viewer: Viewer | null, notice?:
 
         <h2>What's inside</h2>
         <div class="inside">
-          ${scenes.map(
-            (scene) => html`<div class="piece"><span class="ic">${icon('monitor', 20)}</span><div><b>${scene}</b><small>Scene</small></div></div>`
-          )}
-          ${pack.has_transition
+          ${hasPack
+            ? scenes.map(
+                (scene) => html`<div class="piece"><span class="ic">${icon('monitor', 20)}</span><div><b>${scene}</b><small>Scene for Hydracast</small></div></div>`
+              )
+            : ''}
+          ${hasPack && pack.has_transition
             ? html`<div class="piece"><span class="ic">${icon('shuffle', 20)}</span><div><b>Scene transition</b><small>Used between every scene</small></div></div>`
             : ''}
-          <div class="piece"><span class="ic">${icon('layers', 20)}</span><div><b>${pack.files} file${pack.files === 1 ? '' : 's'}</b><small>Images, video and sound, kept with the pack</small></div></div>
+          ${[...uses].map(
+            ([use, n]) =>
+              html`<div class="piece"><span class="ic">${icon(useIcon(use), 20)}</span><div><b>${n} ${use}${n === 1 || /s$/.test(use) ? '' : 's'}</b><small>For your channel page</small></div></div>`
+          )}
         </div>
+
+        ${art.length
+          ? html`<h2>For your channel page</h2>
+              ${showArt
+                ? html`<div class="gallery">
+                    ${art.map(
+                      (g) => html`<a class="art ${g.width <= 128 && g.width === g.height ? 'small' : ''}" href="/packs/${pack.id}/graphics/${g.n}" title="${g.name}">
+                        <span class="pic"><img src="/packs/${pack.id}/graphics/${g.n}" alt="${g.name}" loading="lazy" /></span>
+                        <span class="cap"><b>${g.use}</b>${g.width}x${g.height}</span>
+                      </a>`
+                    )}
+                  </div>`
+                : html`<p class="hint">The ${art.length} pictures are shown here once the pack is yours.</p>`}`
+          : ''}
 
         <h2>About this pack</h2>
         <p class="desc">${pack.description || 'The creator has not written a description.'}</p>
@@ -471,14 +571,17 @@ async function packPage(env: Env, pack: PackRow, viewer: Viewer | null, notice?:
         <div class="buy">
           <div class="tags">
             ${paid ? html`<span class="tag paid">${price}</span>` : html`<span class="tag free">Free</span>`}
-            <span class="tag kind">${icon(CATEGORY_ICONS[pack.category] ?? 'grid', 13)} ${kind}</span>
-            ${pack.preview_video ? html`<span class="tag kind">${icon('play', 12)} Video preview</span>` : ''}
+            ${kinds.map((k) => html`<a class="tag kind" href="/packs?category=${k}">${icon(CATEGORY_ICONS[k] ?? 'grid', 13)} ${CATEGORIES[k] ?? k}</a>`)}
+            ${pack.preview_video ? html`<span class="tag kind">${icon('play', 12)} Video</span>` : ''}
             ${pack.status !== 'approved' ? html`<span class="status ${pack.status}">${pack.status}</span>` : ''}
           </div>
           <h1>${pack.name}</h1>
           <a class="creator" href="/u/${pack.owner_id}">
             ${pack.owner_avatar ? html`<img class="avatar" src="${pack.owner_avatar}" alt="" />` : html`<span class="initial">${pack.owner_name.slice(0, 1).toUpperCase()}</span>`}
-            <span>by <b>${pack.owner_name}</b></span>
+            <span>
+              by <b>${pack.owner_name}</b>
+              <small>Community creator - ${made.n} pack${made.n === 1 ? '' : 's'}, ${count(made.downloads)} downloads</small>
+            </span>
           </a>
           ${pack.status === 'rejected' && pack.reason ? html`<p class="hint">Reviewer's note: ${pack.reason}</p>` : ''}
           <div class="actions">${get}</div>
@@ -486,13 +589,14 @@ async function packPage(env: Env, pack: PackRow, viewer: Viewer | null, notice?:
         </div>
         <div class="stats">
           <div><b>${count(pack.downloads)}</b><span>Downloads</span></div>
-          <div><b>${scenes.length}</b><span>Scene${scenes.length === 1 ? '' : 's'}</span></div>
-          <div><b>${megabytes(pack.bytes)}</b><span>Size</span></div>
+          ${hasPack
+            ? html`<div><b>${scenes.length}</b><span>Scene${scenes.length === 1 ? '' : 's'}</span></div>`
+            : html`<div><b>${art.length}</b><span>Image${art.length === 1 ? '' : 's'}</span></div>`}
+          <div><b>${megabytes(pack.bytes + (hasPack ? artBytes : 0))}</b><span>Size</span></div>
         </div>
         <div class="box">
           <dl class="facts">
-            <dt>Made for</dt>
-            <dd>${pack.canvas_w}x${pack.canvas_h}</dd>
+            ${hasPack ? html`<dt>Made for</dt><dd>${pack.canvas_w}x${pack.canvas_h}</dd>` : ''}
             ${hosts.length ? html`<dt>Opens pages from</dt><dd>${hosts.join(', ')}</dd>` : ''}
             <dt>Published</dt>
             <dd>${day(pack.created_at)}</dd>
@@ -509,21 +613,70 @@ async function packPage(env: Env, pack: PackRow, viewer: Viewer | null, notice?:
       </aside>
     </div>
 
-    ${others.results.length
+    ${more.length
       ? html`<div class="shelf">
-            <h2>${icon('sparkles', 20)} ${others.results.some((p) => p.owner_id === pack.owner_id) ? `More from ${pack.owner_name}` : `More ${kind.toLowerCase()}`}</h2>
-            <a class="more" href="/packs?category=${pack.category}">See all ${icon('arrow', 14)}</a>
+            <h2>${icon('sparkles', 20)} ${more.some((p) => p.owner_id === pack.owner_id) ? `More from ${pack.owner_name}` : `More ${kind.toLowerCase()}`}</h2>
+            <a class="more" href="/packs?category=${kinds[0]}">See all ${icon('arrow', 14)}</a>
           </div>
-          <div class="grid">${others.results.map(card)}</div>`
+          <div class="grid">${more.map(card)}</div>`
       : ''}
   `
   return respond(
     page(pack.name, viewer, body, notice ? { text: notice, bad } : undefined, {
-      description: `${pack.name} - ${paid ? price : 'free'} ${kind.toLowerCase()} pack for Hydracast by ${pack.owner_name}. ${pack.description}`.slice(0, 300)
+      description: `${pack.name} - ${paid ? price : 'free'} ${kinds.map((k) => (CATEGORIES[k] ?? k).toLowerCase()).join(', ')} by ${pack.owner_name}, from the Hydracast community. ${pack.description}`.slice(0, 300)
     }),
     bad ? 400 : 200
   )
 }
+
+/** Every channel graphic of a product as one zip, or one of them as itself. */
+async function packGraphics(env: Env, viewer: Viewer | null, id: string, which: string | undefined, ctx: ExecutionContext): Promise<Response> {
+  const pack = await getPack(env, id)
+  if (!pack) return notFound(viewer)
+  const owned = !!viewer && (await owns(env, viewer.id, pack))
+  if (!mayHaveArt(pack, viewer, owned)) return notFound(viewer)
+  const art = graphicsOf(pack)
+  if (which !== undefined) {
+    const g = art.find((item) => String(item.n) === which)
+    const object = g ? await env.PACKS.get(graphicKey(id, g.n)) : null
+    if (!g || !object) return notFound(viewer)
+    return new Response(object.body, {
+      headers: {
+        'content-type': g.type,
+        'content-length': String(object.size),
+        'x-content-type-options': 'nosniff',
+        'content-security-policy': "default-src 'none'",
+        'cache-control': pack.price_cents ? 'private, max-age=3600' : 'public, max-age=86400'
+      }
+    })
+  }
+  if (!art.length) return notFound(viewer)
+  const files: { name: string; data: Uint8Array }[] = []
+  const used = new Set<string>()
+  for (const g of art) {
+    const object = await env.PACKS.get(graphicKey(id, g.n))
+    if (!object) continue
+    // Sorted into a folder for what each is for, and never two of one name.
+    let name = `${safeName(g.use, 'Other')}/${safeName(g.name, `image-${g.n}`)}`
+    if (used.has(name.toLowerCase())) name = name.replace(/(\.\w+)?$/, `-${g.n}$1`)
+    used.add(name.toLowerCase())
+    files.push({ name, data: new Uint8Array(await object.arrayBuffer()) })
+  }
+  // A product that is only pictures is counted when they are taken; one with
+  // scenes is counted by its scene file.
+  if (pack.status === 'approved' && !pack.has_pack) {
+    ctx.waitUntil(env.DB.prepare('UPDATE packs SET downloads = downloads + 1 WHERE id = ?').bind(id).run())
+  }
+  const archive = safeName(pack.name, 'graphics').replace(/\s+/g, '-')
+  return new Response(zip(files), {
+    headers: {
+      'content-type': 'application/zip',
+      'content-disposition': `attachment; filename="${archive}-channel-graphics.zip"`,
+      'cache-control': 'no-store'
+    }
+  })
+}
+
 
 /** Whether a free pack has been added to an account's library from the site. */
 async function inLibrary(env: Env, userId: string, packId: string): Promise<boolean> {
@@ -534,7 +687,8 @@ async function inLibrary(env: Env, userId: string, packId: string): Promise<bool
 async function saveToLibrary(env: Env, viewer: Viewer, id: string, keep: boolean): Promise<Response> {
   const pack = await getPack(env, id)
   if (!pack || pack.status !== 'approved') return notFound(viewer)
-  if (pack.price_cents) return redirect(`/packs/${id}`)
+  // Only scenes go in the library; pictures for a channel page are downloaded.
+  if (pack.price_cents || !pack.has_pack) return redirect(`/packs/${id}`)
   if (keep) {
     await env.DB.prepare('INSERT OR IGNORE INTO saved_packs (user_id, pack_id, added_at) VALUES (?, ?, ?)')
       .bind(viewer.id, id, Date.now())
@@ -621,15 +775,39 @@ async function uploadPage(env: Env, viewer: Viewer, error = ''): Promise<Respons
   const seller = await env.DB.prepare('SELECT paypal_email FROM users WHERE id = ?').bind(viewer.id).first<{ paypal_email: string }>()
   const canSell = salesOpen(env) && !!seller?.paypal_email
   const body = html`
-    <h1>Publish a pack</h1>
-    <p class="sub">
-      Export it from Hydracast first: <b>Scenes &amp; sources</b>, then the up arrow at the top of
-      <b>Scenes</b>. Its name and description come from the pack itself.
-    </p>
+    <section class="banner">
+      <h1>Share with the community</h1>
+      <p>
+        Everything here is made by streamers for streamers. Publish scenes for Hydracast, pictures for
+        a Twitch or Kick channel page, or both together as one pack.
+      </p>
+    </section>
     <form class="stack" method="post" action="/upload" enctype="multipart/form-data">
       <label
-        >Pack file <span class="hint">A .${PACK_EXTENSION} file, up to ${maxPackMb(env)} MB.</span>
-        <input name="pack" type="file" accept=".${PACK_EXTENSION}" required />
+        >Scene pack
+        <span class="hint">
+          A .${PACK_EXTENSION} file, up to ${maxPackMb(env)} MB. Export it from Hydracast: <b>Scenes &amp; sources</b>,
+          then the up arrow at the top of <b>Scenes</b>. Its name and description come from the file. Leave it
+          out if you are only sharing pictures.
+        </span>
+        <input name="pack" type="file" accept=".${PACK_EXTENSION}" />
+      </label>
+      <label
+        >Channel graphics
+        <span class="hint">
+          Optional. Emotes, stickers, banners, panels - PNG, JPEG, GIF or WebP, up to ${MAX_GRAPHICS} of them,
+          ${MAX_GRAPHIC_BYTES / 1024 / 1024} MB each. Each is labelled by its size: 112x112 is an emote, 1200x480 a
+          Twitch banner, 1280x700 a Kick banner, 320 wide a panel.
+        </span>
+        <input name="graphics" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple />
+      </label>
+      <label
+        >Name <span class="hint">Only needed without a scene pack, which names itself.</span>
+        <input name="name" maxlength="80" placeholder="Neon emotes" />
+      </label>
+      <label
+        >Description <span class="hint">Only needed without a scene pack.</span>
+        <textarea name="description" rows="3" maxlength="1000"></textarea>
       </label>
       <label
         >Preview image <span class="hint">A screenshot of it in use. PNG, JPEG or WebP, up to 2 MB, 16:9 looks best.</span>
@@ -640,12 +818,14 @@ async function uploadPage(env: Env, viewer: Viewer, error = ''): Promise<Respons
         <span class="hint">Optional. A short clip of it moving - alerts going off, a transition, an animated scene. WebM or MP4, up to ${MAX_VIDEO_BYTES / 1024 / 1024} MB.</span>
         <input name="video" type="file" accept="video/webm,video/mp4" />
       </label>
-      <label
-        >What kind of pack is it?
-        <select name="category">
-          ${Object.entries(CATEGORIES).map(([id, label]) => html`<option value="${id}">${label}</option>`)}
-        </select>
-      </label>
+      <fieldset>
+        <legend>What is it? Tick every kind it is - a full theme is usually scenes, alerts and a transition too.</legend>
+        <div class="kindpick">
+          ${Object.entries(CATEGORIES).map(
+            ([id, label]) => html`<label><input type="checkbox" name="category" value="${id}" /> ${icon(CATEGORY_ICONS[id], 16)} ${label}</label>`
+          )}
+        </div>
+      </fieldset>
       <label
         >Tags <span class="hint">Optional. A few words people might search for, separated by commas.</span>
         <input name="tags" maxlength="120" placeholder="neon, minimal, fps" />
@@ -663,8 +843,8 @@ async function uploadPage(env: Env, viewer: Viewer, error = ''): Promise<Respons
           </span>`}
       <button class="primary">Send for review</button>
       <span class="hint">
-        Every pack is looked at before it is listed. Only upload work that is yours to share, and
-        nothing that is not fit for a general audience.
+        Someone from the community looks at every pack before it is listed. Only upload work that is
+        yours to share, and nothing that is not fit for a general audience.
       </span>
     </form>
   `
@@ -789,11 +969,13 @@ async function adminPage(env: Env, viewer: Viewer, notice = ''): Promise<Respons
                 <a href="/packs/${pack.id}"><b>${pack.name}</b></a> by ${pack.owner_name}
                 <div class="hint">
                   ${pack.price_cents ? money(pack.price_cents, currencyOf(env)) : 'Free'} -
-                  ${CATEGORIES[pack.category] ?? pack.category} - ${megabytes(pack.bytes)} - ${pack.files} file(s) -
-                  scenes: ${list(pack.scenes).join(', ')}
+                  ${kindsOf(pack).map((k) => CATEGORIES[k] ?? k).join(', ')} - ${megabytes(pack.bytes)}
+                  ${pack.has_pack ? ` - ${pack.files} file(s) - scenes: ${list(pack.scenes).join(', ')}` : ''}
+                  ${graphicsOf(pack).length ? ` - ${graphicsOf(pack).length} channel graphic(s)` : ''}
                   ${list(pack.hosts).length ? ` - opens pages from: ${list(pack.hosts).join(', ')}` : ''}
                 </div>
-                <a class="hint" href="/packs/${pack.id}/download"><u>Download to inspect</u></a>
+                ${pack.has_pack ? html`<a class="hint" href="/packs/${pack.id}/download"><u>Download to inspect</u></a> ` : ''}
+                ${graphicsOf(pack).length ? html`<a class="hint" href="/packs/${pack.id}/graphics"><u>Download the pictures</u></a>` : ''}
               </div>
               <form method="post" action="/admin/packs/${pack.id}">
                 <input name="reason" placeholder="Reason, if rejecting" maxlength="200" />
@@ -925,11 +1107,15 @@ async function upload(request: Request, env: Env, viewer: Viewer): Promise<Respo
   } catch {
     return uploadPage(env, viewer, 'That upload could not be read. Try again.')
   }
-  const file = form.get('pack') as unknown
+  const field = form.get('pack') as unknown
+  const file = field instanceof File && field.size ? field : null
+  const pictures = (form.getAll('graphics') as unknown[]).filter((g): g is File => g instanceof File && g.size > 0)
   const preview = form.get('preview') as unknown
-  if (!(file instanceof File) || !file.size) return uploadPage(env, viewer, 'Choose a pack file to publish.')
+  if (!file && !pictures.length) return uploadPage(env, viewer, 'Choose a scene pack, channel graphics, or both.')
   if (!(preview instanceof File) || !preview.size) return uploadPage(env, viewer, 'Add a preview image.')
-  if (file.size > limit) return uploadPage(env, viewer, `That pack is over the ${maxPackMb(env)} MB limit.`)
+  if (pictures.length > MAX_GRAPHICS) return uploadPage(env, viewer, `That is more than ${MAX_GRAPHICS} pictures.`)
+  const total = (file?.size ?? 0) + pictures.reduce((sum, g) => sum + g.size, 0)
+  if (total > limit) return uploadPage(env, viewer, `That pack is over the ${maxPackMb(env)} MB limit.`)
   if (preview.size > MAX_PREVIEW_BYTES) return uploadPage(env, viewer, 'The preview image is over 2 MB.')
 
   const previewBytes = new Uint8Array(await preview.arrayBuffer())
@@ -938,17 +1124,37 @@ async function upload(request: Request, env: Env, viewer: Viewer): Promise<Respo
   const video = await readVideo(form.get('video'))
   if (typeof video === 'string') return uploadPage(env, viewer, video)
 
-  const text = await file.text()
-  let raw: unknown
-  try {
-    raw = JSON.parse(text)
-  } catch {
-    return uploadPage(env, viewer, 'That file is not a Hydracast pack.')
+  // Each picture is taken for what its bytes say it is, never for its name.
+  const art: (Graphic & { data: Uint8Array })[] = []
+  for (const [n, picture] of pictures.entries()) {
+    if (picture.size > MAX_GRAPHIC_BYTES) return uploadPage(env, viewer, `${picture.name} is over ${MAX_GRAPHIC_BYTES / 1024 / 1024} MB.`)
+    const data = new Uint8Array(await picture.arrayBuffer())
+    const info = imageInfo(data)
+    if (!info || !info.width || !info.height) return uploadPage(env, viewer, `${picture.name} is not a PNG, JPEG, GIF or WebP picture.`)
+    const extension = info.type.split('/')[1].replace('jpeg', 'jpg')
+    const name = `${safeName(picture.name.replace(/\.\w+$/, ''), `image-${n + 1}`)}.${extension}`
+    art.push({ n, name, type: info.type, width: info.width, height: info.height, bytes: data.length, use: useOf(info.width, info.height), data })
   }
-  const pack = readPack(raw)
-  if (typeof pack === 'string') return uploadPage(env, viewer, pack)
-  const odd = Object.values(pack.assets).find((asset) => !ASSET_TYPES.test(asset.name))
-  if (odd) return uploadPage(env, viewer, `This pack carries a file Hydracast would not use: ${odd.name}`)
+
+  let text = ''
+  let pack: Pack | null = null
+  if (file) {
+    text = await file.text()
+    let raw: unknown
+    try {
+      raw = JSON.parse(text)
+    } catch {
+      return uploadPage(env, viewer, 'That file is not a Hydracast pack.')
+    }
+    const read = readPack(raw)
+    if (typeof read === 'string') return uploadPage(env, viewer, read)
+    const odd = Object.values(read.assets).find((asset) => !ASSET_TYPES.test(asset.name))
+    if (odd) return uploadPage(env, viewer, `This pack carries a file Hydracast would not use: ${odd.name}`)
+    pack = read
+  }
+  const name = (pack?.name ?? String(form.get('name') ?? '')).replace(/[\u0000-\u001f]/g, '').trim().slice(0, 80)
+  const description = (pack?.description ?? String(form.get('description') ?? '')).trim().slice(0, 1000)
+  if (!name) return uploadPage(env, viewer, 'Give the pictures a name.')
 
   // A price is only taken from someone who can be paid for it.
   const seller = await env.DB.prepare('SELECT paypal_email FROM users WHERE id = ?').bind(viewer.id).first<{ paypal_email: string }>()
@@ -958,7 +1164,11 @@ async function upload(request: Request, env: Env, viewer: Viewer): Promise<Respo
     return uploadPage(env, viewer, 'Add your PayPal address on your account page before selling a pack.')
   }
 
-  const category = String(form.get('category') ?? '')
+  // Every kind ticked, in the order they are offered; a pack that names none
+  // is filed by what it carries.
+  const ticked = new Set(form.getAll('category').map(String))
+  const kinds = Object.keys(CATEGORIES).filter((k) => ticked.has(k))
+  if (!kinds.length) kinds.push(pack ? 'scene' : 'emotes')
   const tags = String(form.get('tags') ?? '')
     .split(',')
     .map((tag) => tag.replace(/[^\w\- ]+/g, '').trim().toLowerCase())
@@ -967,32 +1177,37 @@ async function upload(request: Request, env: Env, viewer: Viewer): Promise<Respo
     .join(', ')
 
   const id = crypto.randomUUID()
-  await env.PACKS.put(fileKey(id), text, { httpMetadata: { contentType: 'application/octet-stream' } })
+  if (pack) await env.PACKS.put(fileKey(id), text, { httpMetadata: { contentType: 'application/octet-stream' } })
+  for (const g of art) await env.PACKS.put(graphicKey(id, g.n), g.data, { httpMetadata: { contentType: g.type } })
   await env.PACKS.put(previewKey(id), previewBytes, { httpMetadata: { contentType: previewType } })
   if (video) await env.PACKS.put(videoKey(id), video.bytes, { httpMetadata: { contentType: video.type } })
   await env.DB.prepare(
-    `INSERT INTO packs (id, owner_id, name, description, category, tags, canvas_w, canvas_h, scenes, hosts,
-       files, has_transition, bytes, preview_type, status, created_at, price_cents, preview_video)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
+    `INSERT INTO packs (id, owner_id, name, description, category, categories, tags, canvas_w, canvas_h, scenes, hosts,
+       files, has_transition, bytes, preview_type, status, created_at, price_cents, preview_video, graphics, has_pack)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`
   )
     .bind(
       id,
       viewer.id,
-      pack.name,
-      pack.description,
-      CATEGORIES[category] ? category : 'scene',
+      name,
+      description,
+      kinds[0],
+      JSON.stringify(kinds),
       tags,
-      pack.canvas.width,
-      pack.canvas.height,
-      JSON.stringify(pack.scenes.map((scene) => scene.name.slice(0, 60)).slice(0, 40)),
-      JSON.stringify(hostsOf(pack)),
-      Object.keys(pack.assets).length,
-      pack.transition ? 1 : 0,
-      file.size,
+      pack?.canvas.width ?? 0,
+      pack?.canvas.height ?? 0,
+      JSON.stringify(pack ? pack.scenes.map((scene) => scene.name.slice(0, 60)).slice(0, 40) : []),
+      JSON.stringify(pack ? hostsOf(pack) : []),
+      pack ? Object.keys(pack.assets).length : art.length,
+      pack?.transition ? 1 : 0,
+      // The scene file's size, or for pictures alone, all of them together.
+      file?.size ?? art.reduce((sum, g) => sum + g.bytes, 0),
       previewType,
       Date.now(),
       price,
-      video?.type ?? ''
+      video?.type ?? '',
+      JSON.stringify(art.map(({ data: _data, ...g }) => g)),
+      pack ? 1 : 0
     )
     .run()
   return redirect(`/packs/${id}?sent=1`)
@@ -1054,7 +1269,7 @@ async function removePack(env: Env, viewer: Viewer, id: string): Promise<Respons
       env.DB.prepare('DELETE FROM saved_packs WHERE pack_id = ?').bind(id),
       env.DB.prepare('DELETE FROM packs WHERE id = ?').bind(id)
     ])
-    await env.PACKS.delete([fileKey(id), previewKey(id), videoKey(id)])
+    await env.PACKS.delete([fileKey(id), previewKey(id), videoKey(id), ...graphicsOf(pack).map((g) => graphicKey(id, g.n))])
   }
   const said = `${pack.name} was ${done}.`
   return viewer.id === pack.owner_id ? accountPage(env, viewer, said) : adminPage(env, viewer, said)
@@ -1074,7 +1289,7 @@ async function review(request: Request, env: Env, viewer: Viewer, id: string): P
 
 async function download(env: Env, viewer: Viewer | null, id: string, ctx: ExecutionContext): Promise<Response> {
   const pack = await getPack(env, id)
-  if (!pack || !maySee(pack, viewer)) return notFound(viewer)
+  if (!pack || !maySee(pack, viewer) || !pack.has_pack) return notFound(viewer)
   // The file of a paid pack goes only to its creator and to reviewers. Buyers
   // get it through the app, never as something that can be passed on.
   if (pack.price_cents > 0 && !(viewer && (viewer.admin || viewer.id === pack.owner_id))) return notFound(viewer)
@@ -1162,6 +1377,7 @@ async function apiPacks(request: Request, env: Env): Promise<Response> {
       name: pack.name,
       description: pack.description,
       category: pack.category,
+      categories: kindsOf(pack),
       creator: pack.owner_name,
       bytes: pack.bytes,
       downloads: pack.downloads,
@@ -1170,7 +1386,8 @@ async function apiPacks(request: Request, env: Env): Promise<Response> {
       page: `${origin}/packs/${pack.id}`,
       preview: `${origin}/packs/${pack.id}/preview`,
       video: pack.preview_video ? `${origin}/packs/${pack.id}/video` : null,
-      download: pack.price_cents ? null : `${origin}/packs/${pack.id}/download`
+      download: pack.price_cents || !pack.has_pack ? null : `${origin}/packs/${pack.id}/download`,
+      graphics: graphicsOf(pack).length && !pack.price_cents ? `${origin}/packs/${pack.id}/graphics` : null
     })),
     { headers: { 'access-control-allow-origin': '*', 'cache-control': 'public, max-age=60' } }
   )
@@ -1188,6 +1405,11 @@ async function landing(env: Env, viewer: Viewer | null): Promise<Response> {
   // Only what the popular shelf is not already showing.
   const fresh = newest.filter((p) => !popular.some((q) => q.id === p.id)).slice(0, 4)
   const counts = await categoryCounts(env)
+  const { results: creators } = await env.DB.prepare(
+    `SELECT users.id, users.name, users.avatar, COUNT(*) AS packs, COALESCE(SUM(packs.downloads), 0) AS downloads
+     FROM packs JOIN users ON users.id = packs.owner_id WHERE packs.status = 'approved'
+     GROUP BY users.id ORDER BY downloads DESC, packs DESC LIMIT 6`
+  ).all<{ id: string; name: string; avatar: string; packs: number; downloads: number }>()
   const [w1, w2, w3] = popular
   const shot = (pack: PackRow | undefined, cls: string): Safe | string =>
     pack
@@ -1196,11 +1418,12 @@ async function landing(env: Env, viewer: Viewer | null): Promise<Response> {
   const body = html`
     <section class="hero">
       <div>
-        <span class="eyebrow"><b>Free</b> Multistreaming studio for Windows</span>
+        <span class="eyebrow"><b>Free</b> From the community, to the community</span>
         <h1>One stream in. <span>Every platform out.</span></h1>
         <p class="lead">
           Build your stream from scenes and sources, and send it to Twitch, YouTube, Kick and more at once -
-          with chat, alerts and viewer counts from all of them in one window.
+          with chat, alerts and viewer counts from all of them in one window. Its scenes, alerts and
+          emotes are made and shared by the streamers who use it.
         </p>
         <div class="ctas">
           <a class="btn primary big" href="/download">${icon('download', 18)} Download for Windows</a>
@@ -1237,19 +1460,51 @@ async function landing(env: Env, viewer: Viewer | null): Promise<Response> {
           <div class="grid">${popular.map(card)}</div>`
       : ''}
 
-    <div class="shelf">
-      <h2>${icon('grid', 20)} Find packs by kind</h2>
-      <a class="more" href="/packs">Browse everything ${icon('arrow', 14)}</a>
-    </div>
-    <div class="tiles">
-      ${Object.entries(CATEGORIES).map(
-        ([id, label]) => html`<a class="tile ${id}" href="/packs?category=${id}">
-          <span class="ic">${icon(CATEGORY_ICONS[id], 22)}</span>
-          <b>${label}</b>
-          <span>${counts[id] ? `${counts[id]} pack${counts[id] === 1 ? '' : 's'} - ` : ''}${CATEGORY_BLURBS[id]}</span>
-        </a>`
-      )}
-    </div>
+    <section class="community">
+      <div class="intro">
+        <span class="eyebrow"><b>Community</b> Made by streamers, for streamers</span>
+        <h2>From the community, <span class="grad">to the community</span></h2>
+        <p>
+          Hydracast is free, and so is everything most people share on it. Every overlay, alert, emote and
+          banner here was made by someone who streams, and checked by a person before it was listed.
+        </p>
+      </div>
+      <div class="pillars">
+        <div class="pillar"><span class="ic">${icon('upload', 22)}</span><b>Anyone can publish</b><span>Export your scenes from Hydracast, or upload pictures for a channel page, and share them with everyone.</span></div>
+        <div class="pillar"><span class="ic">${icon('shield', 22)}</span><b>Checked by people</b><span>Nothing is listed until someone has looked at it. A pack can only use the files inside it.</span></div>
+        <div class="pillar"><span class="ic">${icon('heart', 22)}</span><b>Free first, fair when not</b><span>Most packs cost nothing. When a creator sells one, they keep what is left after PayPal and a ${env.COMMISSION_PERCENT || '10'}% share that keeps the site running.</span></div>
+      </div>
+      ${creators.length
+        ? html`<div class="creators">
+            <span class="label">${icon('users', 16)} Creators in the community</span>
+            ${creators.map(
+              (c) => html`<a class="maker" href="/u/${c.id}">
+                ${c.avatar ? html`<img class="avatar" src="${c.avatar}" alt="" />` : html`<span class="initial">${c.name.slice(0, 1).toUpperCase()}</span>`}
+                <span><b>${c.name}</b><small>${c.packs} pack${c.packs === 1 ? '' : 's'} - ${count(c.downloads)} downloads</small></span>
+              </a>`
+            )}
+            <a class="maker join" href="/upload"><span class="initial">${icon('plus', 16)}</span><span><b>You?</b><small>Publish your first pack</small></span></a>
+          </div>`
+        : ''}
+    </section>
+
+    ${[
+      ['For your stream', 'Scenes, alerts and transitions that go straight into Hydracast', STREAM_KINDS],
+      ['For your channel page', 'Emotes, stickers, banners and panels for Twitch and Kick', CHANNEL_KINDS]
+    ].map(
+      ([title, line, group]) => html`<div class="shelf">
+          <h2>${icon(group === STREAM_KINDS ? 'monitor' : 'smile', 20)} ${title as string} <small>${line as string}</small></h2>
+        </div>
+        <div class="tiles">
+          ${(group as string[]).map(
+            (id) => html`<a class="tile ${id}" href="/packs?category=${id}">
+              <span class="ic">${icon(CATEGORY_ICONS[id], 22)}</span>
+              <b>${CATEGORIES[id]}</b>
+              <span>${counts[id] ? `${counts[id]} pack${counts[id] === 1 ? '' : 's'} - ` : ''}${CATEGORY_BLURBS[id]}</span>
+            </a>`
+          )}
+        </div>`
+    )}
 
     ${fresh.length
       ? html`<div class="shelf">
@@ -1277,9 +1532,9 @@ async function landing(env: Env, viewer: Viewer | null): Promise<Response> {
 
     <section class="cta">
       <div>
-        <h2>Make overlays or alerts?</h2>
+        <h2>Made something for your stream?</h2>
         <p>
-          Publish them here for every Hydracast streamer to find.
+          Give back to the community: publish it here for every Hydracast streamer to find.
           ${salesOpen(env) ? `Share them free, or sell them - you keep what is left after PayPal's fee and a ${env.COMMISSION_PERCENT || '10'}% commission.` : 'Packs are free to publish and free to share.'}
         </p>
       </div>
@@ -1756,6 +2011,8 @@ export default {
           : beginOAuth(request, env, name, safeNext(url.searchParams.get('next')))
       }
 
+      const art = /^\/packs\/([0-9a-f-]{36})\/graphics(?:\/(\d{1,3}))?$/.exec(path)
+      if (art) return packGraphics(env, viewer, art[1], art[2], ctx)
       const pack = /^\/packs\/([0-9a-f-]{36})(\/download|\/preview|\/video)?$/.exec(path)
       if (pack) {
         if (pack[2] === '/download') return download(env, viewer, pack[1], ctx)
