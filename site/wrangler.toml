@@ -12,7 +12,7 @@ routes = [{ pattern = "hydracast.space", custom_domain = true }]
 [vars]
 # Site user ids allowed to review uploads, comma-separated. Yours is shown on
 # the Account page once you have signed in.
-ADMIN_USER_IDS = ""
+ADMIN_USER_IDS = "bfd79c4d-75f9-4bbc-98a1-ab4e11c9002b"
 # Largest pack accepted, in MB. The Worker reads a pack whole to check it, so
 # this is bounded by its memory rather than by storage.
 MAX_PACK_MB = "25"
