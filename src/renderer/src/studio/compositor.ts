@@ -30,6 +30,7 @@ import {
   sourcesInUse
 } from '@shared/studio'
 import { cssFilter, filterOf, maskRadius, scrollOffset } from '@shared/filters'
+import { pickGameTarget } from '@shared/gamematch'
 import { AUDIO_WORKLETS } from './worklets'
 import { Keyer } from './keyer'
 
@@ -883,11 +884,11 @@ export class Compositor {
   }
 
   /**
-   * Game capture in auto or fullscreen mode: keeps asking which window covers
-   * a monitor and captures that one. Auto holds on to a game it has found for
-   * as long as its window exists, so tabbing out to read chat does not blank
-   * the stream; fullscreen mode lets go the moment the game stops covering the
-   * screen.
+   * Game capture in auto or fullscreen mode. Auto locks on to the window
+   * recognised as a game - or, when none is, the one covering a monitor - and
+   * holds it for as long as it exists, whatever else comes to the front; it
+   * moves only when a different game is recognised. Fullscreen mode follows
+   * whatever covers the screen and lets go the moment it stops.
    */
   private followGame(resource: Resource, source: SceneSource): void {
     resource.status = 'missing'
@@ -898,10 +899,10 @@ export class Compositor {
       if (resource.released || resource.busy) return
       resource.busy = true
       try {
-        const found = await window.hydracast.findGameWindow()
+        const auto = source.gameMode !== 'fullscreen'
+        const found = await window.hydracast.findGameWindow(auto ? 'auto' : 'fullscreen')
         if (resource.released) return
-        let want = found?.id ?? null
-        if (!want && source.gameMode === 'auto' && resource.stream) want = resource.target ?? null
+        const want = auto ? pickGameTarget(found, resource.stream ? (resource.target ?? null) : null) : (found?.id ?? null)
         if (want === resource.target && (!want || resource.stream)) return
 
         this.dropStream(resource)
@@ -913,6 +914,7 @@ export class Compositor {
           try {
             const stream = await this.openDesktop(want)
             await this.attach(resource, stream, () => {
+              window.hydracast.gameWindowGone(want)
               this.dropStream(resource)
               resource.target = null
               resource.status = 'missing'
@@ -920,6 +922,7 @@ export class Compositor {
               this.notify()
             })
           } catch {
+            window.hydracast.gameWindowGone(want)
             resource.target = null
             resource.status = 'missing'
             resource.detail = 'Found a game but could not capture it - try Display capture'

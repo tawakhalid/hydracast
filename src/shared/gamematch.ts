@@ -11,12 +11,36 @@ import type { CategoryOption } from './types'
 
 /** The window in front, as the helper reports it. */
 export interface ForegroundApp {
+  /** The window's handle, when the watcher reported one. */
+  hwnd?: number
   /** Full path of the program, or empty when Windows would not say. */
   exe: string
   /** "Product name" and "File description" from the program's version info. */
   product: string
   description: string
   title: string
+}
+
+/** A window a game capture could follow. */
+export interface GameTarget {
+  /** Chromium's capture id for the window. */
+  id: string
+  name: string
+  /** True when it was recognised as a game by name; false when it merely fills the screen. */
+  game: boolean
+}
+
+/**
+ * Which window a game capture in auto mode should be on.
+ *
+ * A game it is already holding stays held: the streamer tabbing to chat, a
+ * browser or Hydracast itself changes nothing. It moves for one reason - a
+ * different window recognised as a game. A window that only fills the screen
+ * is taken when nothing is held, never in place of something that is.
+ */
+export function pickGameTarget(found: GameTarget | null, held: string | null): string | null {
+  if (found && (found.game || !held)) return found.id
+  return held
 }
 
 /** What the popup offers. */

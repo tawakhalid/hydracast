@@ -5,8 +5,8 @@
  * The cost of getting this wrong is a popup naming the wrong game, or one that
  * keeps coming back, so most of what is checked here is restraint.
  */
-import { gameQueries, isIgnoredApp, matchCategory, normalizeGameName } from '../src/shared/gamematch'
-import type { ForegroundApp, GameSuggestion } from '../src/shared/gamematch'
+import { gameQueries, isIgnoredApp, matchCategory, normalizeGameName, pickGameTarget } from '../src/shared/gamematch'
+import type { ForegroundApp, GameSuggestion, GameTarget } from '../src/shared/gamematch'
 import type { CategoryOption } from '../src/shared/types'
 import { GameDetector } from '../src/main/gamedetect'
 
@@ -134,6 +134,44 @@ void (async () => {
   state.enabled = false
   await see(league)
   check('nothing is looked up while the feature is off', state.searches === 0 && state.offers.length === 0)
+
+  // ---- which window a game capture holds ------------------------------------
+  const win = (id: string, game: boolean): GameTarget => ({ id, name: id, game })
+  check('with nothing held, a recognised game is taken', pickGameTarget(win('lol', true), null) === 'lol')
+  check('and so is a window that only fills the screen', pickGameTarget(win('full', false), null) === 'full')
+  check('a held game stays held when nothing is found', pickGameTarget(null, 'lol') === 'lol')
+  check('and when a browser fills the screen in front of it', pickGameTarget(win('chrome', false), 'lol') === 'lol')
+  check('a different recognised game takes over', pickGameTarget(win('cs', true), 'lol') === 'cs')
+  check('with nothing found and nothing held there is nothing to capture', pickGameTarget(null, null) === null)
+
+  ;({ state, detector, see } = makeHost())
+  check('no game is held before one is recognised', detector.gameWindow() === null)
+  await see({ ...league, hwnd: 101 })
+  check('a recognised game becomes the window to hold', detector.gameWindow()?.hwnd === 101 && detector.gameWindow()?.game === 'League of Legends')
+  await see({ ...calc, hwnd: 202 })
+  check('another program coming to the front does not change it', detector.gameWindow()?.hwnd === 101)
+  await see({ ...cs, hwnd: 303 })
+  check('another game does', detector.gameWindow()?.hwnd === 303 && detector.gameWindow()?.game === 'Counter-Strike')
+  detector.forget(101)
+  check('an earlier window closing does not disturb it', detector.gameWindow()?.hwnd === 303)
+  detector.forget(303)
+  check('its own window closing leaves nothing held', detector.gameWindow() === null)
+  await see({ ...cs, hwnd: 404 })
+  check('the game reopened is picked up again without another lookup', detector.gameWindow()?.hwnd === 404 && state.searches === 3, state.searches + ' searches')
+
+  // The popup can be off while games are still recognised for the capture.
+  const quiet = { offers: 0 }
+  const silent = new GameDetector({
+    enabled: () => false,
+    watching: () => true,
+    destinations: () => ['Twitch'],
+    search: async (query) => options(...(catalogue[query] ?? [])),
+    currentGame: async () => null,
+    suggest: () => void quiet.offers++,
+    log: () => undefined
+  })
+  await (silent as unknown as { consider(a: ForegroundApp, q: string[]): Promise<void> }).consider({ ...league, hwnd: 505 }, gameQueries(league))
+  check('with the popup switched off the game is still held, and nothing is offered', silent.gameWindow()?.hwnd === 505 && quiet.offers === 0)
 
   console.log(failures ? `\n${failures} FAILED` : '\nALL CHECKS PASSED')
   process.exit(failures ? 1 : 0)

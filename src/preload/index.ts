@@ -20,6 +20,7 @@ import type { SlobsCollection, SlobsImport, SlobsOptions } from '@shared/slobs'
 import type { Pack } from '@shared/pack'
 import type { AccountState, LibraryPack, StudioVersion } from '@shared/site'
 import type { UpdateState } from '@shared/update'
+import type { GameTarget } from '@shared/gamematch'
 import type {
   AudioDevice,
   BrowserFrame,
@@ -102,9 +103,11 @@ const api = {
     ipcRenderer.invoke('studio:read-image', file),
   readText: (file: string): Promise<string | null> => ipcRenderer.invoke('studio:read-text', file),
   mediaUrl: (file: string): Promise<string> => ipcRenderer.invoke('studio:media-url', file),
-  /** The fullscreen window a game capture should follow, if there is one. */
-  findGameWindow: (): Promise<{ id: string; name: string } | null> =>
-    ipcRenderer.invoke('studio:game-window'),
+  /** The window a game capture should follow, if there is one, and whether it was recognised as a game. */
+  findGameWindow: (mode: 'auto' | 'fullscreen'): Promise<GameTarget | null> =>
+    ipcRenderer.invoke('studio:game-window', mode),
+  /** A game capture's window has closed, or could not be captured. */
+  gameWindowGone: (id: string): void => ipcRenderer.send('studio:game-gone', id),
   openBrowserSource: (key: string, options: BrowserSourceOptions): Promise<boolean> =>
     ipcRenderer.invoke('studio:browser-open', key, options),
   closeBrowserSource: (key: string): void => ipcRenderer.send('studio:browser-close', key),

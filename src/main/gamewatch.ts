@@ -22,7 +22,9 @@ const IDLE_MS = 15000
  *
  * "Covers a monitor" is the test because it is what both exclusive and
  * borderless fullscreen look like from outside, and it is the same test OBS
- * applies. The foreground window wins when two monitors each hold one.
+ * applies. A maximised window with a title bar reaches every edge too, so it
+ * is ruled out - otherwise a browser brought to the front would pass for the
+ * game. The foreground window wins when two monitors each hold one.
  */
 const SCRIPT = `
 $ErrorActionPreference = 'Stop'
@@ -39,6 +41,8 @@ public static class HydraWin {
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr h);
+  [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int i);
   [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h, uint f);
   [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr m, ref MONITORINFO i);
@@ -51,6 +55,7 @@ public static class HydraWin {
 
   static bool Covers(IntPtr h, uint self) {
     if (!IsWindowVisible(h) || IsIconic(h)) return false;
+    if (IsZoomed(h) && (GetWindowLong(h, -16) & 0x00C00000) == 0x00C00000) return false;
     uint pid; GetWindowThreadProcessId(h, out pid);
     if (pid == self) return false;
     int cloaked = 0;

@@ -299,6 +299,8 @@ async function bootServices(): Promise<void> {
       .sort((a, b) => Number(b.kind === 'twitch') - Number(a.kind === 'twitch'))
   gameDetector = new GameDetector({
     enabled: () => getConfig().settings.suggestGame && infoPlatforms().length > 0,
+    // Recognising the game is also what a game capture holds on to, popup or no popup.
+    watching: () => infoPlatforms().length > 0,
     destinations: () => infoPlatforms().map((p) => p.name),
     // Twitch's catalogue is the fuller of the two, so it is asked when it is there.
     search: async (query) => {
@@ -1222,10 +1224,20 @@ function registerIpc(): void {
   ipcMain.handle('studio:read-text', (_e, file: string) => readText(file))
   ipcMain.handle('studio:media-url', (_e, file: string) => mediaUrl(file))
 
-  /** The window a game capture in auto or fullscreen mode should follow. */
-  ipcMain.handle('studio:game-window', () => {
+  /**
+   * The window a game capture should follow. In auto mode that is the game
+   * recognised by name, whether or not it fills the screen or is in front;
+   * failing that, and always in fullscreen mode, whatever covers a monitor.
+   */
+  ipcMain.handle('studio:game-window', (_e, mode?: string) => {
+    const game = mode === 'fullscreen' ? null : gameDetector.gameWindow()
+    if (game) return { id: `window:${game.hwnd}:0`, name: game.title, game: true }
     const found = gameWatcher.current()
-    return found ? { id: `window:${found.hwnd}:0`, name: found.title } : null
+    return found ? { id: `window:${found.hwnd}:0`, name: found.title, game: false } : null
+  })
+  ipcMain.on('studio:game-gone', (_e, id: string) => {
+    const hwnd = Number(/^window:(\d+):/.exec(String(id))?.[1])
+    if (hwnd) gameDetector.forget(hwnd)
   })
 
   ipcMain.handle('studio:browser-open', (_e, key: string, options: BrowserSourceOptions) => {

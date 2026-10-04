@@ -4,9 +4,9 @@ import type { ForegroundApp, GameSuggestion } from '@shared/gamematch'
 import { gameQueries, matchCategory, normalizeGameName } from '@shared/gamematch'
 
 /**
- * Prints the window in front whenever it changes: the program's path, the
- * product name and description from its version info, and the window title,
- * tab-separated. Hydracast itself is reported as an empty line.
+ * Prints the window in front whenever it changes: its handle, the program's
+ * path, the product name and description from its version info, and the
+ * window title, tab-separated. Hydracast itself is reported as an empty line.
  *
  * PowerShell for the same reason as fullscreen detection: it is a handful of
  * user32 calls, and not worth a compiled addon.
@@ -62,7 +62,7 @@ public static class HydraFront {
       if (QueryFullProcessImageName(p, 0, name, ref size)) exe = name.ToString();
       CloseHandle(p);
     }
-    return Clean(exe) + "\\t" + (exe.Length > 0 ? NamesOf(exe) : "\\t") + "\\t" + Clean(title.ToString());
+    return h.ToInt64().ToString() + "\\t" + Clean(exe) + "\\t" + (exe.Length > 0 ? NamesOf(exe) : "\\t") + "\\t" + Clean(title.ToString());
   }
 }
 "@
@@ -122,9 +122,11 @@ class ForegroundWatcher {
       const lines = buffer.split(/\r?\n/)
       buffer = lines.pop() ?? ''
       for (const line of lines) {
-        const [exe, product, description, title] = line.split('\t')
+        const [hwnd, exe, product, description, title] = line.split('\t')
         this.onChange(
-          line.trim() ? { exe, product: product ?? '', description: description ?? '', title: title ?? '' } : null
+          line.trim()
+            ? { hwnd: Number(hwnd) || 0, exe: exe ?? '', product: product ?? '', description: description ?? '', title: title ?? '' }
+            : null
         )
       }
     })
@@ -152,8 +154,13 @@ class ForegroundWatcher {
 
 /** What the detector needs from the rest of the app, kept narrow so it can be tested. */
 export interface GameDetectorHost {
-  /** False when the feature is switched off or no destination could be updated. */
+  /** False when the popup is switched off or no destination could be updated. */
   enabled(): boolean
+  /**
+   * Whether to recognise games at all - which a game capture needs even with
+   * the popup switched off. Left out, it follows `enabled`.
+   */
+  watching?(): boolean
   /** Names of the destinations a game would be pushed to. */
   destinations(): string[]
   /** Searches the categories of the destination used as the reference. */
@@ -166,6 +173,16 @@ export interface GameDetectorHost {
 
 /** A game has to hold the foreground this long before it is worth a popup. */
 const SETTLE_MS = 8000
+/** And this long before a game capture moves to it - long enough to ignore a window flicked past. */
+const LOCK_MS = 1500
+
+/** The window of the game being played, for a game capture to hold on to. */
+export interface GameWindow {
+  hwnd: number
+  title: string
+  /** The category it was recognised as. */
+  game: string
+}
 
 /**
  * Notices when a game comes to the front and offers to set it as the category
@@ -174,10 +191,16 @@ const SETTLE_MS = 8000
  * It only ever offers. Changing what a channel is listed under is the
  * streamer's call - a launcher, a benchmark or a second game opened for a
  * minute would each rewrite it otherwise.
+ *
+ * It also remembers which window that game is. A game capture locks on to it
+ * and stays there while the streamer reads chat or changes a setting, and
+ * moves only when a different recognised game comes to the front.
  */
 export class GameDetector {
   private watcher: ForegroundWatcher
   private settle: NodeJS.Timeout | null = null
+  private lockTimer: NodeJS.Timeout | null = null
+  private locked: GameWindow | null = null
   /** Program -> the category it turned out to be, or null for "not a game". */
   private known = new Map<string, string | null>()
   /** Normalised names not to offer again: turned down, or already what is set. */
@@ -192,12 +215,32 @@ export class GameDetector {
 
   /** Starts or stops watching to match the setting and the connected accounts. */
   sync(): void {
-    if (this.host.enabled()) this.watcher.start()
+    if (this.watching()) this.watcher.start()
     else if (this.watcher.running) {
       this.watcher.stop()
-      if (this.settle) clearTimeout(this.settle)
-      this.settle = null
+      this.clearTimers()
     }
+  }
+
+  private watching(): boolean {
+    return this.host.watching ? this.host.watching() : this.host.enabled()
+  }
+
+  private clearTimers(): void {
+    if (this.settle) clearTimeout(this.settle)
+    if (this.lockTimer) clearTimeout(this.lockTimer)
+    this.settle = null
+    this.lockTimer = null
+  }
+
+  /** The window of the last game recognised, until it is reported closed. */
+  gameWindow(): GameWindow | null {
+    return this.locked
+  }
+
+  /** That window has closed: there is no game to hold on to until the next one. */
+  forget(hwnd: number): void {
+    if (this.locked?.hwnd === hwnd) this.locked = null
   }
 
   /** The streamer set this game themselves, here or through the popup. */
@@ -215,10 +258,13 @@ export class GameDetector {
   private onForeground(app: ForegroundApp | null): void {
     // Hydracast coming to the front says nothing about what is being played.
     if (!app) return
-    if (this.settle) clearTimeout(this.settle)
-    this.settle = null
+    this.clearTimers()
     const queries = gameQueries(app)
     if (!queries.length) return
+    this.lockTimer = setTimeout(() => {
+      this.lockTimer = null
+      void this.recognise(app, queries).catch(() => undefined)
+    }, LOCK_MS)
     this.settle = setTimeout(() => {
       this.settle = null
       void this.consider(app, queries).catch((err: Error) =>
@@ -227,9 +273,9 @@ export class GameDetector {
     }, SETTLE_MS)
   }
 
-  private async consider(app: ForegroundApp, queries: string[]): Promise<void> {
-    if (!this.host.enabled()) return
-    const mine = ++this.sequence
+  /** Which category this program is, if it is a game - and if so, its window is the one to hold. */
+  private async recognise(app: ForegroundApp, queries: string[]): Promise<string | null> {
+    if (!this.watching()) return null
     const key = `${app.exe}|${queries[0]}`.toLowerCase()
 
     let game = this.known.get(key)
@@ -246,7 +292,16 @@ export class GameDetector {
       this.known.set(key, game)
       if (game) this.host.log('info', `Detected ${game} (${app.title || queries[0]})`)
     }
-    if (!game || mine !== this.sequence) return
+    if (game && app.hwnd && this.locked?.hwnd !== app.hwnd) {
+      this.locked = { hwnd: app.hwnd, title: app.title || game, game }
+    }
+    return game
+  }
+
+  private async consider(app: ForegroundApp, queries: string[]): Promise<void> {
+    const mine = ++this.sequence
+    const game = await this.recognise(app, queries)
+    if (!game || mine !== this.sequence || !this.host.enabled()) return
 
     const name = normalizeGameName(game)
     if (name === this.current || name === this.offered || this.declined.has(name)) return
@@ -263,8 +318,7 @@ export class GameDetector {
   }
 
   stop(): void {
-    if (this.settle) clearTimeout(this.settle)
-    this.settle = null
+    this.clearTimers()
     this.watcher.stop()
   }
 }

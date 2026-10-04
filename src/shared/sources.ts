@@ -186,11 +186,11 @@ export const SOURCE_FIELDS: Record<SourceKind, SourceField[]> = {
       label: 'Mode',
       type: 'select',
       options: [
-        { value: 'auto', label: 'Auto - follow the game, keep it when you tab out' },
+        { value: 'auto', label: 'Auto - lock on to the game, keep it when you tab out' },
         { value: 'fullscreen', label: 'Capture any fullscreen application' },
         { value: 'window', label: 'Capture specific window' }
       ],
-      hint: 'Auto and fullscreen pick up whichever window covers a whole monitor. Auto then holds on to it until it closes, so tabbing out does not blank the stream.'
+      hint: 'Auto locks on to the game it recognises (or, failing that, the window filling the screen) and stays on it while you use other windows. It moves only when another game comes to the front. Fullscreen follows whatever fills the screen.'
     },
     captureWindow((s) => s.gameMode === 'window')
   ],
