@@ -13,6 +13,7 @@
  */
 import type { Env } from './index'
 import { isAdmin, randomToken } from './auth'
+import { AGREED_SQL } from './agree'
 
 /** How many copies of Hydracast one account may be signed in on. */
 export const MAX_DEVICES = 3
@@ -228,13 +229,20 @@ export async function appApi(request: Request, env: Env, path: string): Promise<
   // Seen-at is what the account page shows beside each PC.
   await env.DB.prepare('UPDATE app_tokens SET last_seen = ? WHERE token_hash = ?').bind(Date.now(), user.tokenHash).run()
 
+  const agreed = !!(await env.DB.prepare(`SELECT ${AGREED_SQL} AS agreed FROM users WHERE users.id = ?`).bind(user.id).first<{ agreed: number }>())?.agreed
+
   if (path === '/api/app/me' && method === 'GET') {
-    return json({ user: { id: user.id, name: user.name, avatar: user.avatar }, licenceDays: LICENCE_DAYS })
+    return json({ user: { id: user.id, name: user.name, avatar: user.avatar }, licenceDays: LICENCE_DAYS, agreed })
   }
 
   if (path === '/api/app/signout' && method === 'POST') {
     await env.DB.prepare('DELETE FROM app_tokens WHERE token_hash = ?').bind(user.tokenHash).run()
     return json({ ok: true })
+  }
+
+  // Everything else waits until the account has accepted the current terms.
+  if (!agreed) {
+    return fail(403, `Accept the Terms of Service at ${origin}/agree to keep using your account in Hydracast`)
   }
 
   if (path === '/api/app/library' && method === 'GET') {

@@ -142,7 +142,7 @@ export async function captureOrder(
   order: string,
   purchaseId: string,
   cents: number
-): Promise<{ feeCents: number } | string> {
+): Promise<{ feeCents: number; captureId: string } | string> {
   let data: Record<string, unknown>
   try {
     data = await call(env, `/v2/checkout/orders/${encodeURIComponent(order)}/capture`, {}, `capture-${purchaseId}`)
@@ -158,7 +158,25 @@ export async function captureOrder(
     return 'The amount paid does not match the price'
   }
   const breakdown = capture.seller_receivable_breakdown as { paypal_fee?: { value?: string } } | undefined
-  return { feeCents: Math.round(Number(breakdown?.paypal_fee?.value ?? 0) * 100) || 0 }
+  return {
+    feeCents: Math.round(Number(breakdown?.paypal_fee?.value ?? 0) * 100) || 0,
+    captureId: typeof capture.id === 'string' ? capture.id : ''
+  }
+}
+
+/** Gives a buyer their money back in full. Null when PayPal did it, else why not. */
+export async function refundCapture(env: Env, captureId: string, purchaseId: string, reason: string): Promise<string | null> {
+  try {
+    const data = await call(
+      env,
+      `/v2/payments/captures/${encodeURIComponent(captureId)}/refund`,
+      { note_to_payer: reason.slice(0, 255) },
+      `refund-${purchaseId}`
+    )
+    return data.status === 'COMPLETED' || data.status === 'PENDING' ? null : `PayPal answered ${String(data.status ?? 'nothing')}`
+  } catch (err) {
+    return (err as Error).message
+  }
 }
 
 /** Sends a seller their earnings. Answers with PayPal's batch id. */

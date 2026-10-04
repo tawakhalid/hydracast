@@ -58,7 +58,7 @@ const mf = new Miniflare({
 })
 
 let db = await mf.getD1Database('DB')
-const schema = ['0001_init.sql', '0002_shop.sql', '0003_preview_video.sql', '0004_saved_packs.sql', '0005_kinds_and_graphics.sql'].map((f) => fs.readFileSync(path.join(here, '..', 'migrations', f), 'utf-8')).join(';')
+const schema = ['0001_init.sql', '0002_shop.sql', '0003_preview_video.sql', '0004_saved_packs.sql', '0005_kinds_and_graphics.sql', '0006_agreements_reports_refunds.sql'].map((f) => fs.readFileSync(path.join(here, '..', 'migrations', f), 'utf-8')).join(';')
 for (const statement of schema.replace(/--.*$/gm, '').split(';').map((s) => s.trim()).filter(Boolean)) {
   await db.prepare(statement).run()
 }
@@ -92,10 +92,12 @@ function browser() {
     post: (target, fields, extra = {}) =>
       send(target, { method: 'POST', body: fields instanceof FormData ? fields : form(fields), ...extra }),
     /** Goes through a provider's sign-in as the person `who`. */
-    async oauth(name, who, next = '/') {
+    async oauth(name, who, next = '/', agree = true) {
       const start = await send(`/auth/${name}?next=${encodeURIComponent(next)}`)
       const state = new URL(start.headers.get('location')).searchParams.get('state')
-      return send(`/auth/${name}/callback?code=${who}&state=${state}`)
+      const done = await send(`/auth/${name}/callback?code=${who}&state=${state}`)
+      if (agree) await send('/agree', { method: 'POST', body: form({ agree: 'yes', age: 'yes', next: '/' }) })
+      return done
     },
     async userId() {
       return /user id is <code>([0-9a-f-]{36})/.exec(await (await send('/account')).text())?.[1]
@@ -129,6 +131,12 @@ const uploadForm = (pack, preview = png, fields = {}) => {
   form.set('preview', new File([preview], 'shot.png', { type: 'image/png' }))
   form.set('category', fields.category ?? 'overlay')
   form.set('tags', fields.tags ?? 'Neon, <b>Bright</b>')
+  // The creator vouches for the pack, and accepts the creator terms on a first upload.
+  if (fields.rules !== false) form.set('rules', 'yes')
+  if (fields.creator !== false) {
+    form.set('creator', 'yes')
+    form.set('creatorAge', fields.age ?? 'adult')
+  }
   return form
 }
 
@@ -161,17 +169,21 @@ try {
   const ada = browser()
   const weak = await ada.post('/signup', { name: 'Ada', email: 'ada@example.com', password: 'short' })
   check('a short password is refused', weak.status === 400)
-  const made = await ada.post('/signup', { name: 'Ada <i>L</i>', email: ' Ada@Example.com ', password: 'correct horse battery', next: '/upload' })
+  const unticked = await ada.post('/signup', { name: 'Ada', email: 'ada@example.com', password: 'correct horse battery', agree: 'yes' })
+  check('an account is not made without accepting the terms and confirming age', unticked.status === 400 && (await db.prepare('SELECT COUNT(*) AS n FROM users').first()).n === 0)
+  check('the sign-up form asks for both', (await (await visitor.get('/signin')).text()).includes('name="age"'))
+  const made = await ada.post('/signup', { name: 'Ada <i>L</i>', email: ' Ada@Example.com ', password: 'correct horse battery', next: '/upload', agree: 'yes', age: 'yes' })
   check('signing up signs you in and goes where you were headed', made.status === 303 && made.headers.get('location') === '/upload' && ada.jar.has('hc_session'))
   const cookie = made.headers.getSetCookie().find((c) => c.startsWith('hc_session')) ?? ''
   check('the session cookie is HttpOnly, Secure and SameSite', /HttpOnly/.test(cookie) && /Secure/.test(cookie) && /SameSite=Lax/.test(cookie))
+  check('signing up records accepting all three documents', (await db.prepare("SELECT COUNT(*) AS n FROM agreements WHERE via = 'signup'").first()).n === 3)
   const stored = await db.prepare('SELECT email, password, name FROM users').first()
   check('the password is stored hashed, never as typed', stored.password.startsWith('pbkdf2$100000$') && !stored.password.includes('horse'))
   check('the email is normalised', stored.email === 'ada@example.com')
   check('angle brackets are kept out of names', stored.name === 'Ada iL/i', stored.name)
   const session = await db.prepare('SELECT token_hash FROM sessions').first()
   check('only a hash of the session token is stored', session.token_hash !== ada.jar.get('hc_session'))
-  check('the same email cannot be registered twice', (await browser().post('/signup', { name: 'X', email: 'ada@example.com', password: 'another long one' })).status === 400)
+  check('the same email cannot be registered twice', (await browser().post('/signup', { name: 'X', email: 'ada@example.com', password: 'another long one', agree: 'yes', age: 'yes' })).status === 400)
 
   const wrong = browser()
   check('a wrong password is refused', (await wrong.post('/signin', { email: 'ada@example.com', password: 'nope nope nope' })).status === 400)
@@ -199,6 +211,25 @@ try {
   check('a callback with the wrong state is refused', forged.status === 400 && !tess.jar.has('hc_session'))
   const done = await tess.get(`/auth/twitch/callback?code=t1&state=${authorize.searchParams.get('state')}`)
   check('the right one signs in and returns to where it started', done.status === 303 && done.headers.get('location') === '/upload' && tess.jar.has('hc_session'))
+
+  // ---- accepting the terms -------------------------------------------------------
+  const gated = await tess.get('/account')
+  check('a new account must accept the terms before anything else', gated.status === 303 && gated.headers.get('location') === '/agree?next=%2Faccount')
+  check('even a form posted elsewhere goes to the terms', (await tess.post('/account', { name: 'Sneaky' })).headers.get('location')?.startsWith('/agree'))
+  const agreeText = await (await tess.get('/agree?next=%2Faccount')).text()
+  check('the page links every document and asks for both boxes', ['/terms', '/guidelines', '/privacy', '/help/accounts'].every((p) => agreeText.includes(`href="${p}"`)) && agreeText.includes('name="agree"') && agreeText.includes('name="age"'))
+  check('the documents open without agreeing', (await tess.get('/terms')).status === 200 && (await tess.get('/privacy')).status === 200 && (await visitor.get('/guidelines')).status === 200)
+  check('agreeing without both boxes is refused', (await tess.post('/agree', { agree: 'yes', next: '/account' })).status === 400)
+  check('nor from another site', (await tess.post('/agree', { agree: 'yes', age: 'yes' }, { origin: 'https://evil.example' })).status === 403)
+  const accepted = await tess.post('/agree', { agree: 'yes', age: 'yes', next: '/account' })
+  check('agreeing carries on to where they were going', accepted.status === 303 && accepted.headers.get('location') === '/account')
+  const tessRecords = (await db.prepare("SELECT * FROM agreements WHERE via = 'web' ORDER BY document").all()).results
+  check('a record is kept of each document accepted', tessRecords.map((r) => r.document).join() === 'guidelines,privacy,terms')
+  const termsRecord = tessRecords.find((r) => r.document === 'terms')
+  const statement = JSON.parse(termsRecord.statement)
+  check('naming the exact version and a fingerprint of its text', statement.version === termsRecord.version && /^[0-9a-f]{64}$/.test(termsRecord.text_sha256) && statement.sha256 === termsRecord.text_sha256 && statement.kind === 'hydracast-agreement')
+  check('and the record is theirs to see on the account page', (await (await tess.get('/account')).text()).includes(`/account/agreements/${termsRecord.id}`) && (await tess.get(`/account/agreements/${termsRecord.id}`)).status === 200)
+  check('but nobody else\'s', (await ada.get(`/account/agreements/${termsRecord.id}`)).status === 404)
   check('the provider name and picture are used', (await (await tess.get('/account')).text()).includes('Twitch t1'))
   const tessId = await tess.userId()
   const again = browser()
@@ -224,6 +255,9 @@ try {
   check('a login that belongs to someone else cannot be attached', (await clash.text()).includes('already belongs to another account'))
 
   // ---- publishing ------------------------------------------------------------
+  check('a pack is not taken without the creator vouching it follows the rules', (await (await ada.post('/upload', uploadForm(makePack(), png, { rules: false }))).text()).includes('Community Guidelines'))
+  check('nor a first one without the creator terms', (await (await ada.post('/upload', uploadForm(makePack(), png, { creator: false }))).text()).includes('Creator and Seller Terms'))
+  check('the publish form asks for both, and explains the fee once selling is open', (await (await ada.get('/upload')).text()).includes('name="rules"'))
   check('a file that is not a pack is refused', (await (await ada.post('/upload', uploadForm('not json'))).text()).includes('not a Hydracast pack'))
   check('a pack with no scenes is refused', (await ada.post('/upload', uploadForm(makePack({ scenes: [] })))).status === 400)
   check('a pack carrying a program is refused', (await (await ada.post('/upload', uploadForm(makePack({ assets: { a1: { name: 'run.exe', data: 'AA' } } })))).text()).includes('run.exe'))
@@ -240,6 +274,8 @@ try {
   check('a good pack is accepted', sent.status === 303 && /^\/packs\/[0-9a-f-]{36}$/.test(packPath), sent.headers.get('location') ?? String(sent.status))
   const row = await db.prepare('SELECT * FROM packs').first()
   check('it waits for review', row.status === 'pending')
+  const vouched = await db.prepare("SELECT * FROM agreements WHERE via = 'upload' ORDER BY document").all()
+  check('the creator terms and the creator\'s word for this pack are on record', vouched.results.map((r) => r.document).join() === 'creator,guidelines' && vouched.results[0].age === 'adult' && vouched.results[1].subject === row.id)
   check('the hosts its pages open are recorded for the reviewer', row.hosts === '["widgets.example.com"]', row.hosts)
   check('tags are tidied', row.tags === 'neon, bbrightb', row.tags)
 
@@ -305,7 +341,7 @@ try {
   const visitorView = await (await visitor.get(packPath)).text()
   check('a visitor is asked to sign in to add a free pack to a library', visitorView.includes(`/signin?next=${encodeURIComponent(packPath)}`))
   const keeper = browser()
-  await keeper.post('/signup', { name: 'Kim', email: 'kim@example.com', password: 'a long enough password' })
+  await keeper.post('/signup', { name: 'Kim', email: 'kim@example.com', password: 'a long enough password', agree: 'yes', age: 'yes' })
   check('someone signed in can add it', (await (await keeper.post(`${packPath}/save`, {})).text()).includes('is in your library'))
   check('twice does no harm', (await keeper.post(`${packPath}/save`, {})).status === 200 && (await db.prepare('SELECT COUNT(*) AS n FROM saved_packs').first()).n === 1)
   check('the page then says so', (await (await keeper.get(packPath)).text()).includes('In your library'))
@@ -314,6 +350,29 @@ try {
   check('a visitor cannot add one', (await visitor.post(`${packPath}/save`, {})).status === 303)
   check('it can be taken out again', (await (await keeper.post(`${packPath}/unsave`, {})).text()).includes('taken out of your library') && !(await (await keeper.get('/library')).text()).includes(packPath))
   await keeper.post(`${packPath}/save`, {})
+
+  // ---- reports -------------------------------------------------------------------
+  check('a listed pack links to reporting it', visitorView.includes(`${packPath}/report`))
+  check('anyone can open the report form', (await visitor.get(`${packPath}/report`)).status === 200)
+  check('a report needs a reason', (await visitor.post(`${packPath}/report`, { details: 'bad' })).status === 400)
+  const reported = await visitor.post(`${packPath}/report`, { reason: 'sexual', details: 'The <b>preview</b> is not ok' })
+  check('a visitor can report it', reported.status === 200 && (await reported.text()).includes('your report was sent'))
+  const queued = await (await tess.get('/admin')).text()
+  check('the reviewer sees it at the top, marked urgent, as text', queued.includes('Sexual or suggestive content') && queued.includes('urgent') && queued.includes('&lt;b&gt;preview'))
+  const reportId = (await db.prepare('SELECT id FROM reports').first()).id
+  check('nobody but a reviewer can act on it', (await keeper.post(`/admin/reports/${reportId}`, { action: 'remove' })).status === 403)
+  await tess.post(`/admin/reports/${reportId}`, { action: 'dismiss' })
+  check('a reviewer can dismiss it', (await db.prepare('SELECT status FROM reports').first()).status === 'dismissed' && (await visitor.get(packPath)).status === 200)
+  for (let i = 0; i < 9; i++) await visitor.post(`${packPath}/report`, { reason: 'other' })
+  check('reports from one place are rate-limited', (await (await visitor.post(`${packPath}/report`, { reason: 'other' })).text()).includes('a lot of reports'))
+  await db.prepare('DELETE FROM reports').run()
+  await db.prepare('DELETE FROM login_attempts').run()
+
+  // ---- headers -------------------------------------------------------------------
+  const secured = await visitor.get('/')
+  check('pages tell browsers to keep to HTTPS', (secured.headers.get('strict-transport-security') ?? '').includes('max-age=31536000'))
+  check('and so do files', (await visitor.get(`${packPath}/preview`)).headers.get('strict-transport-security') !== null)
+  check('pages shut off the camera, microphone and location', (secured.headers.get('permissions-policy') ?? '').includes('camera=()'))
 
   // ---- icons -------------------------------------------------------------------
   check('every page names the icon', visitorView.includes('href="/favicon.ico"') && visitorView.includes('src="/logo.png"'))

@@ -25,7 +25,7 @@ const keys = crypto.generateKeyPairSync('ed25519')
 const privateKey = keys.privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64')
 
 /** PayPal, as far as the Worker can tell, and a record of what it was asked. */
-const paypal = { orders: new Map(), payouts: [], capture: 'ok', payout: 'ok', next: 1 }
+const paypal = { orders: new Map(), payouts: [], refunds: [], capture: 'ok', payout: 'ok', next: 1 }
 const outbound = async (request) => {
   const url = new URL(request.url)
   const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
@@ -55,6 +55,7 @@ const outbound = async (request) => {
             captures: [
               {
                 status: paypal.capture === 'pending' ? 'PENDING' : 'COMPLETED',
+                id: `CAPTURE-${capture[1]}`,
                 custom_id: paypal.capture === 'other' ? 'someone-else' : unit.custom_id,
                 amount,
                 seller_receivable_breakdown: { paypal_fee: { currency_code: 'USD', value: '0.59' } }
@@ -64,6 +65,11 @@ const outbound = async (request) => {
         }
       ]
     })
+  }
+  const refund = /^\/v2\/payments\/captures\/([\w-]+)\/refund$/.exec(url.pathname)
+  if (refund) {
+    paypal.refunds.push({ capture: refund[1], note: body.note_to_payer, requestId: request.headers.get('paypal-request-id') })
+    return json({ id: `REFUND-${paypal.refunds.length}`, status: 'COMPLETED' })
   }
   if (url.pathname === '/v1/payments/payouts') {
     if (paypal.payout === 'fail') return json({ message: 'INSUFFICIENT_FUNDS' }, 422)
@@ -89,7 +95,7 @@ const options = (admin = '') => ({
 })
 const mf = new Miniflare(options())
 let db = await mf.getD1Database('DB')
-const schema = ['0001_init.sql', '0002_shop.sql', '0003_preview_video.sql', '0004_saved_packs.sql', '0005_kinds_and_graphics.sql'].map((f) => fs.readFileSync(path.join(here, '..', 'migrations', f), 'utf-8')).join(';')
+const schema = ['0001_init.sql', '0002_shop.sql', '0003_preview_video.sql', '0004_saved_packs.sql', '0005_kinds_and_graphics.sql', '0006_agreements_reports_refunds.sql'].map((f) => fs.readFileSync(path.join(here, '..', 'migrations', f), 'utf-8')).join(';')
 for (const statement of schema.replace(/--.*$/gm, '').split(';').map((s) => s.trim()).filter(Boolean)) {
   await db.prepare(statement).run()
 }
@@ -113,7 +119,7 @@ function browser() {
     get: (target) => send(target),
     post: (target, fields) => send(target, { method: 'POST', body: fields instanceof FormData ? fields : new URLSearchParams(fields) }),
     async signUp(name) {
-      await this.post('/signup', { name, email: `${name.toLowerCase()}@example.com`, password: 'a long enough password' })
+      await this.post('/signup', { name, email: `${name.toLowerCase()}@example.com`, password: 'a long enough password', agree: 'yes', age: 'yes' })
       return /user id is <code>([0-9a-f-]{36})/.exec(await (await send('/account')).text())[1]
     }
   }
@@ -163,6 +169,9 @@ const uploadForm = (price) => {
   form.set('preview', new File([png], 'shot.png', { type: 'image/png' }))
   form.set('category', 'theme')
   if (price !== undefined) form.set('price', price)
+  form.set('rules', 'yes')
+  form.set('creator', 'yes')
+  form.set('creatorAge', 'adult')
   return form
 }
 const one = (sql, ...args) => db.prepare(sql).bind(...args).first()
@@ -181,9 +190,26 @@ try {
 
   // ---- pricing ---------------------------------------------------------------
   check('a price is not offered to someone who cannot be paid', !(await (await seller.get('/upload')).text()).includes('name="price"'))
-  check('nor accepted from them', (await (await seller.post('/upload', uploadForm('9.99'))).text()).includes('Add your PayPal address'))
+  check('nor accepted from them', (await (await seller.post('/upload', uploadForm('9.99'))).text()).includes('PayPal address'))
   check('a PayPal address that is not one is refused', (await (await seller.post('/account/paypal', { paypal: 'nope' })).text()).includes('does not look like'))
-  await seller.post('/account/paypal', { paypal: 'Sela@PayPal.example' })
+  check(
+    'being paid needs the seller to confirm they are an adult and accept the creator terms',
+    (await (await seller.post('/account/paypal', { paypal: 'Sela@PayPal.example' })).text()).includes('18 or older') &&
+      !(await one('SELECT paypal_email FROM users WHERE id = ?', sellerId)).paypal_email
+  )
+  await seller.post('/account/paypal', { paypal: 'Sela@PayPal.example', adult: 'yes' })
+  const payoutsRecord = await one("SELECT * FROM agreements WHERE via = 'payouts'")
+  check(
+    'which goes on the record, signed by the site',
+    payoutsRecord?.document === 'creator' && payoutsRecord.age === 'adult' &&
+      crypto.verify(null, Buffer.from(payoutsRecord.statement), keys.publicKey, Buffer.from(payoutsRecord.signature, 'base64'))
+  )
+  check(
+    'so a changed record would not verify',
+    !crypto.verify(null, Buffer.from(payoutsRecord.statement.replace('adult', 'guardian')), keys.publicKey, Buffer.from(payoutsRecord.signature, 'base64'))
+  )
+  const jwk = keys.publicKey.export({ format: 'jwk' })
+  check('and the public key to check it with is published', (await (await browser().get('/legal')).text()).includes(jwk.x))
   check('the PayPal address is saved', (await one('SELECT paypal_email FROM users WHERE id = ?', sellerId)).paypal_email === 'sela@paypal.example')
   check('now a price is offered', (await (await seller.get('/upload')).text()).includes('name="price"'))
   for (const bad of ['0.50', '501', 'abc', '-5', '9.999']) {
@@ -385,20 +411,49 @@ try {
   check('an abandoned payment is not an order', !(await (await other.get('/orders')).text()).includes('HC-'))
 
   // ---- paying sellers --------------------------------------------------------
-  check('a seller sees what they are owed', (await (await seller.get('/account')).text()).includes('8.40 USD waiting to be paid out'))
+  check('the capture is kept for refunds', (await one('SELECT paypal_capture FROM purchases WHERE id = ?', purchase.id)).paypal_capture === `CAPTURE-${order}`)
+  check('a new sale is held before it can be paid out', (await (await seller.get('/account')).text()).includes('8.40 USD still in the 30-day hold'))
   check('someone who is not a reviewer cannot pay anyone', (await other.post(`/admin/payouts/${sellerId}`, {})).status === 403 && paypal.payouts.length === 0)
-  check('the reviewer sees who is owed', (await (await admin.get('/admin')).text()).includes('8.40 USD'))
+  check('a held sale cannot be paid yet', (await (await admin.post(`/admin/payouts/${sellerId}`, {})).text()).includes('less than 10.00 USD ready') && paypal.payouts.length === 0)
+  const month = 31 * 86400000
+  await db.prepare('UPDATE purchases SET paid_at = paid_at - ?').bind(month).run()
+  check('nor one past the hold that is under the minimum payout', (await (await admin.post(`/admin/payouts/${sellerId}`, {})).text()).includes('less than 10.00 USD ready') && paypal.payouts.length === 0)
+  // A second, older sale - by hand, as the pack is off sale now - takes the seller past the minimum.
+  const ottoId = (await one('SELECT id FROM users WHERE name = ?', 'Otto')).id
+  await db
+    .prepare(
+      `INSERT INTO purchases (id, user_id, pack_id, seller_id, price_cents, fee_cents, commission_cents, seller_cents, status, created_at, paid_at, paypal_capture)
+       VALUES ('old-sale', ?, ?, ?, 500, 50, 50, 400, 'paid', ?, ?, 'CAPTURE-OLD')`
+    )
+    .bind(ottoId, packId, sellerId, Date.now() - month, Date.now() - month)
+    .run()
+  check('the reviewer sees who is owed and what is ready', (await (await admin.get('/admin')).text()).includes('12.40 USD'))
   paypal.payout = 'fail'
   const failed = await (await admin.post(`/admin/payouts/${sellerId}`, {})).text()
-  check('a payout PayPal refuses leaves the money owed', failed.includes('failed') && (await one('SELECT payout_id FROM purchases')).payout_id === null)
+  check('a payout PayPal refuses leaves the money owed', failed.includes('failed') && (await one('SELECT COUNT(*) AS n FROM purchases WHERE payout_id IS NOT NULL')).n === 0)
   paypal.payout = 'ok'
   await admin.post(`/admin/payouts/${sellerId}`, {})
   const item = paypal.payouts[0]?.items[0]
-  check('a payout sends the seller\'s share to their PayPal address', item?.receiver === 'sela@paypal.example' && item?.amount.value === '8.40' && item?.amount.currency === 'USD')
+  check('a payout sends the seller\'s share to their PayPal address', item?.receiver === 'sela@paypal.example' && item?.amount.value === '12.40' && item?.amount.currency === 'USD')
   check('and marks the sale as settled', (await one('SELECT payout_id FROM purchases')).payout_id !== null && (await one("SELECT status FROM payouts WHERE status = 'sent'")).status === 'sent')
   await admin.post(`/admin/payouts/${sellerId}`, {})
   check('paying again sends nothing more', paypal.payouts.length === 1)
-  check('the seller sees it as paid', (await (await seller.get('/account')).text()).includes('8.40 USD paid so far'))
+  check('the seller sees it as paid', (await (await seller.get('/account')).text()).includes('12.40 USD paid so far'))
+
+  // ---- refunds -----------------------------------------------------------------
+  check('only a reviewer can refund', (await buyer.post(`/orders/${purchase.id}/refund`, {})).status === 403 && paypal.refunds.length === 0)
+  check('a reviewer is offered the refund on the order', (await (await admin.get(`/orders/${purchase.id}`)).text()).includes(`/orders/${purchase.id}/refund`))
+  const refunded = await admin.post(`/orders/${purchase.id}/refund`, { reason: 'Did not work' })
+  check(
+    'a refund goes through PayPal against the captured payment, once',
+    refunded.status === 200 && paypal.refunds.length === 1 && paypal.refunds[0].capture === `CAPTURE-${order}` && paypal.refunds[0].requestId === `refund-${purchase.id}`
+  )
+  check('the sale is marked refunded', (await one('SELECT status FROM purchases WHERE id = ?', purchase.id)).status === 'refunded')
+  check("and the pack leaves the buyer's library", (await again.call(`/api/app/packs/${packId}`)).status === 403)
+  const owedBack = await one('SELECT * FROM adjustments')
+  check('a seller already paid for it owes their share back', owedBack?.cents === -840 && owedBack.seller_id === sellerId)
+  check('refunding twice does nothing', (await admin.post(`/orders/${purchase.id}/refund`, {})).status === 400 && paypal.refunds.length === 1)
+  check('what is owed back shows to the reviewer', (await (await admin.get('/admin')).text()).includes('<td class="n">8.40 USD</td>'))
 } catch (err) {
   failures++
   console.log('FAIL  the run threw', err)

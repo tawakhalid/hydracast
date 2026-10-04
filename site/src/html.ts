@@ -91,6 +91,8 @@ export interface Viewer {
   name: string
   avatar: string
   admin: boolean
+  /** Has accepted the current Terms, Guidelines and Privacy Policy. */
+  agreed: boolean
 }
 
 export interface PageOptions {
@@ -175,6 +177,14 @@ export function page(
           <a href="/account">Your packs</a>
           <a href="/orders">Sales and orders</a>
         </div>
+        <div>
+          <b>Trust</b>
+          <a href="/terms">Terms of Service</a>
+          <a href="/guidelines">Community Guidelines</a>
+          <a href="/privacy">Privacy Policy</a>
+          <a href="/creator-terms">Creator and Seller Terms</a>
+          <a href="/help/accounts">How accounts work</a>
+        </div>
       </div>
       <p class="small">Packs are made by their creators in the community, not by Hydracast. Every pack is looked at by a person before it is listed.</p>
     </footer>
@@ -195,6 +205,10 @@ export function respond(content: Safe, status = 200, headers: Record<string, str
       'x-content-type-options': 'nosniff',
       'referrer-policy': 'same-origin',
       'cache-control': 'no-store',
+      // No camera, microphone, location or payment APIs, and no window opened
+      // from elsewhere can reach into this one.
+      'permissions-policy': 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()',
+      'cross-origin-opener-policy': 'same-origin',
       ...headers
     }
   })
@@ -387,6 +401,28 @@ form.stack { display: grid; gap: 14px; max-width: 560px; align-content: start; }
 .piece b { display: block; font-size: 14px; }
 .piece small { display: block; color: var(--faint); font-size: 12px; }
 .creator small { display: block; color: var(--faint); font-size: 12px; }
+.legal { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 36px; align-items: start; }
+.legal nav { position: sticky; top: 86px; display: grid; gap: 4px; }
+.legal nav a { padding: 8px 12px; border-radius: 10px; color: var(--dim); font-weight: 600; font-size: 14px; }
+.legal nav a.on, .legal nav a:hover { color: var(--text); background: var(--panel); }
+.legal article { max-width: 780px; color: var(--dim); font-size: 15px; }
+.legal article h2 { color: var(--text); font-size: 18px; margin: 30px 0 10px; }
+.legal article p, .legal article li { line-height: 1.7; }
+.legal article b { color: var(--text); }
+.legal article ul, .legal article ol { padding-left: 22px; }
+.legal article li + li { margin-top: 6px; }
+.legal .meta { color: var(--faint); font-size: 13px; margin-bottom: 18px; }
+label.check { display: flex; align-items: flex-start; gap: 10px; color: var(--text); font-weight: 500; font-size: 14px; line-height: 1.5; cursor: pointer; }
+label.check input { width: 18px; height: 18px; margin-top: 2px; flex-shrink: 0; accent-color: var(--accent); }
+label.check a { color: var(--text); text-decoration: underline; }
+.docs { display: grid; gap: 10px; margin: 18px 0; }
+.docs a { display: flex; align-items: center; gap: 12px; padding: 14px 16px; border-radius: 14px; background: var(--panel); border: 1px solid var(--stroke); }
+.docs a:hover { border-color: var(--stroke-2); }
+.docs b { display: block; }
+.docs span.hint { display: block; }
+.docs .new { margin-left: auto; }
+pre.record { white-space: pre-wrap; word-break: break-all; padding: 14px; border-radius: 12px; background: rgba(0,0,0,.35); border: 1px solid var(--stroke); font: 12px/1.6 ui-monospace, Consolas, monospace; color: var(--dim); }
+@media (max-width: 900px) { .legal { grid-template-columns: 1fr; } .legal nav { position: static; display: flex; flex-wrap: wrap; } }
 .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
 .art { display: flex; flex-direction: column; border-radius: 14px; overflow: hidden; background: var(--panel); border: 1px solid var(--stroke); transition: border-color .15s ease, transform .15s ease; }
 .art:hover { border-color: rgba(139,108,255,.6); transform: translateY(-2px); }
@@ -513,7 +549,7 @@ table.money td.n, table.money th.n { text-align: right; font-variant-numeric: ta
 
 /* footer */
 footer { margin-top: 40px; border-top: 1px solid var(--stroke); background: rgba(13,16,32,.7); }
-.foot { max-width: 1280px; margin: 0 auto; padding: 40px 28px 20px; display: grid; grid-template-columns: 1.6fr repeat(3, 1fr); gap: 30px; }
+.foot { max-width: 1280px; margin: 0 auto; padding: 40px 28px 20px; display: grid; grid-template-columns: 1.5fr repeat(4, 1fr); gap: 28px; }
 .foot div { display: grid; gap: 9px; align-content: start; font-size: 14px; }
 .foot b { font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: var(--faint); margin-bottom: 4px; }
 .foot div a { color: var(--dim); }

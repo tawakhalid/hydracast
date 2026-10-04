@@ -10,6 +10,7 @@
  */
 import type { Env } from './index'
 import type { Viewer } from './html'
+import { AGREED_SQL } from './agree'
 
 const SESSION_COOKIE = 'hc_session'
 const OAUTH_COOKIE = 'hc_oauth'
@@ -83,13 +84,13 @@ export async function currentViewer(request: Request, env: Env): Promise<Viewer 
   const token = readCookie(request, SESSION_COOKIE)
   if (!token) return null
   const row = await env.DB.prepare(
-    `SELECT users.id, users.name, users.avatar FROM sessions
+    `SELECT users.id, users.name, users.avatar, ${AGREED_SQL} AS agreed FROM sessions
      JOIN users ON users.id = sessions.user_id
      WHERE sessions.token_hash = ? AND sessions.expires_at > ?`
   )
     .bind(await sha256(token), Date.now())
-    .first<{ id: string; name: string; avatar: string }>()
-  return row ? { ...row, admin: isAdmin(env, row.id) } : null
+    .first<{ id: string; name: string; avatar: string; agreed: number }>()
+  return row ? { id: row.id, name: row.name, avatar: row.avatar, agreed: !!row.agreed, admin: isAdmin(env, row.id) } : null
 }
 
 /**

@@ -32,10 +32,13 @@ import {
   validEmail
 } from './auth'
 import { appApi, approveLink, devicesOf, findLink, LICENCE_DAYS, MAX_DEVICES, owns } from './app'
-import { captureOrder, createOrder, currencyOf, money, parsePrice, salesOpen, sendPayout, splitSale } from './shop'
+import { captureOrder, createOrder, currencyOf, money, parsePrice, refundCapture, salesOpen, sendPayout, splitSale } from './shop'
 import type { IconName, Safe, Viewer } from './html'
 import { count, html, icon, megabytes, page, redirect, respond, STYLE } from './html'
 import { FAVICON_ICO, ICON_PNG, LOGO_PNG, TOUCH_PNG } from './icons'
+import { creatorAgreement, docHash, recordAgreement, signingPublicKey } from './agree'
+import type { DocId, LegalDoc } from './legal'
+import { DOCS, FEE_PERCENT, HELP_ACCOUNTS, HOLD_DAYS, MIN_AGE, MIN_PAYOUT_CENTS, OPERATOR, REQUIRED, SELLER_AGE } from './legal'
 import type { Graphic } from './graphics'
 import { imageInfo, MAX_GRAPHIC_BYTES, MAX_GRAPHICS, safeName, useOf, zip } from './graphics'
 
@@ -630,6 +633,7 @@ async function packPage(env: Env, pack: PackRow, viewer: Viewer | null, notice?:
             <dt>Published</dt>
             <dd>${day(pack.created_at)}</dd>
           </dl>
+          ${pack.status === 'approved' && !mine ? html`<p class="hint gap-top"><a href="/packs/${pack.id}/report"><u>Report this pack</u></a> if it breaks the <a href="/guidelines"><u>Community Guidelines</u></a>.</p>` : ''}
         </div>
         ${editVideo}
         ${mine || viewer?.admin
@@ -757,11 +761,189 @@ async function profile(env: Env, viewer: Viewer | null, id: string): Promise<Res
   return respond(page(user.name, viewer, body))
 }
 
+/* ---------------------------------------------------------------- legal ---*/
+
+/** The two boxes ticked to accept the terms: what is agreed to, and that the person is old enough. */
+const agreeBoxes = (): Safe => html`
+  <label class="check"
+    ><input type="checkbox" name="agree" value="yes" required />
+    <span>
+      I have read and agree to the <a href="/terms" target="_blank" rel="noopener">Terms of Service</a>, the
+      <a href="/guidelines" target="_blank" rel="noopener">Community Guidelines</a> and the
+      <a href="/privacy" target="_blank" rel="noopener">Privacy Policy</a>.
+    </span></label
+  >
+  <label class="check"
+    ><input type="checkbox" name="age" value="yes" required />
+    <span>I am at least ${MIN_AGE}, and old enough where I live to accept them - or a parent or guardian has agreed for me.</span></label
+  >
+`
+
+const legalNav = (active: string): Safe => html`
+  <nav>
+    ${Object.values(DOCS).map((d) => html`<a class="${d.path === active ? 'on' : ''}" href="${d.path}">${d.title}</a>`)}
+    <a class="${active === '/help/accounts' ? 'on' : ''}" href="/help/accounts">How accounts work</a>
+    <a class="${active === '/legal' ? 'on' : ''}" href="/legal">Checking a record</a>
+  </nav>
+`
+
+function legalPage(viewer: Viewer | null, doc: LegalDoc): Response {
+  const body = html`
+    <div class="legal">
+      ${legalNav(doc.path)}
+      <article>
+        <h1>${doc.title}</h1>
+        <p class="meta">Version ${doc.version} - in effect from ${doc.version}. ${doc.summary}</p>
+        ${doc.body}
+      </article>
+    </div>
+  `
+  return respond(page(doc.title, viewer, body, undefined, { description: doc.summary }))
+}
+
+function helpPage(viewer: Viewer | null): Response {
+  const body = html`
+    <div class="legal">
+      ${legalNav('/help/accounts')}
+      <article>
+        <h1>How accounts and connections work</h1>
+        ${HELP_ACCOUNTS}
+      </article>
+    </div>
+  `
+  return respond(page('How accounts work', viewer, body))
+}
+
+async function legalIndex(env: Env, viewer: Viewer | null): Promise<Response> {
+  const key = await signingPublicKey(env)
+  const body = html`
+    <div class="legal">
+      ${legalNav('/legal')}
+      <article>
+        <h1>Checking an agreement record</h1>
+        <p>
+          When you accept a document, Hydracast writes down what you accepted - the document, its version, a SHA-256
+          fingerprint of its exact text, the time, and where the acceptance came from - and signs that record with the
+          site's Ed25519 key. Your records are listed on your <a href="/account"><u>account page</u></a>, each with the
+          exact signed text and its signature.
+        </p>
+        <p>
+          Anyone can check a record with the public key below and any Ed25519 tool: the signature must verify against
+          the record's text exactly as shown, character for character. Change a single character and it no longer
+          verifies. The same key signs the licences of bought packs.
+        </p>
+        <h2>The site's public key (Ed25519, base64url)</h2>
+        <pre class="record">${key || 'Not configured on this copy of the site.'}</pre>
+        <h2>The documents and their fingerprints</h2>
+        <div class="docs">
+          ${await Promise.all(
+            Object.values(DOCS).map(
+              async (d) => html`<a href="${d.path}"><span><b>${d.title}</b><span class="hint">Version ${d.version} - SHA-256 ${await docHash(d.id)}</span></span></a>`
+            )
+          )}
+        </div>
+      </article>
+    </div>
+  `
+  return respond(page('Agreement records', viewer, body))
+}
+
+/** Asked of anyone signed in who has not accepted the current documents - new accounts, and everyone after a change. */
+async function agreePage(env: Env, viewer: Viewer, next: string, error = ''): Promise<Response> {
+  const { results } = await env.DB.prepare('SELECT DISTINCT document FROM agreements WHERE user_id = ?').bind(viewer.id).all<{ document: string }>()
+  const before = new Set(results.map((r) => r.document))
+  const body = html`
+    <section class="banner">
+      <h1>${before.size ? 'Our terms have changed' : 'One step before you start'}</h1>
+      <p>
+        ${before.size
+          ? 'Please read and accept the new versions to keep using your account.'
+          : 'Hydracast is made by the community, for the community. To keep it safe for everyone - streamers of every age use it - please read and accept these.'}
+      </p>
+    </section>
+    <div class="split">
+      <div>
+        <div class="docs">
+          ${REQUIRED.map((id) => {
+            const d = DOCS[id]
+            return html`<a href="${d.path}" target="_blank" rel="noopener"
+              >${icon(id === 'privacy' ? 'shield' : id === 'guidelines' ? 'users' : 'library', 20)}
+              <span><b>${d.title}</b><span class="hint">${d.summary}</span></span>
+              ${before.has(id) ? html`<span class="tag kind new">Updated</span>` : ''}</a
+            >`
+          })}
+          <a href="/help/accounts" target="_blank" rel="noopener"
+            >${icon('key', 20)}<span><b>How accounts and connections work</b><span class="hint">What signing in, the app and Twitch or Kick connections can see and do.</span></span></a
+          >
+        </div>
+        <p class="hint">
+          In short: no sexual or suggestive content anywhere, only share work that is yours, and packs are for your
+          own streams. Sellers get the price minus Hydracast's ${FEE_PERCENT}% platform fee and PayPal's fee.
+        </p>
+      </div>
+      <form class="stack box" method="post" action="/agree">
+        <input type="hidden" name="next" value="${next}" />
+        ${agreeBoxes()}
+        <button class="primary big">${icon('check', 18)} I agree</button>
+        <span class="hint">
+          Pressing <b>I agree</b> is your electronic signature. A signed record of it is kept and shown on your account page.
+        </span>
+      </form>
+    </div>
+    <form class="gap-top" method="post" action="/signout"><button class="link">Not now - sign out</button></form>
+  `
+  return respond(page('Accept the terms', viewer, body, error ? { text: error, bad: true } : undefined), error ? 400 : 200)
+}
+
+async function agree(request: Request, env: Env, viewer: Viewer): Promise<Response> {
+  const form = await request.formData()
+  const next = safeNext(String(form.get('next') ?? '/'))
+  if (form.get('agree') !== 'yes' || form.get('age') !== 'yes') {
+    return agreePage(env, viewer, next, 'Tick both boxes to continue.')
+  }
+  await recordAgreement(request, env, viewer.id, REQUIRED, 'web')
+  return redirect(next === '/agree' ? '/' : next)
+}
+
+/** One agreement record, as signed - its owner's to see. */
+async function receiptPage(env: Env, viewer: Viewer, id: string): Promise<Response> {
+  const row = await env.DB.prepare('SELECT * FROM agreements WHERE id = ? AND user_id = ?')
+    .bind(id, viewer.id)
+    .first<{ document: string; version: string; accepted_at: number; statement: string; signature: string; text_sha256: string }>()
+  if (!row) return notFound(viewer)
+  const doc = DOCS[row.document as DocId]
+  const body = html`
+    <div class="legal">
+      ${legalNav('')}
+      <article>
+        <h1>${doc?.title ?? row.document} - your acceptance</h1>
+        <p class="meta">Version ${row.version}, accepted ${new Date(row.accepted_at).toUTCString()}.</p>
+        <h2>The record, exactly as signed</h2>
+        <pre class="record">${row.statement}</pre>
+        <h2>Signature (Ed25519, base64)</h2>
+        <pre class="record">${row.signature || 'This copy of the site has no signing key.'}</pre>
+        <h2>Public key (base64url)</h2>
+        <pre class="record">${await signingPublicKey(env)}</pre>
+        <p>
+          The fingerprint ${row.text_sha256} is the SHA-256 of the document's text as it was shown.
+          ${doc && doc.version === row.version ? html`It is still the current version: <a href="${doc.path}"><u>read it</u></a>.` : 'A newer version has replaced it.'}
+          <a href="/legal"><u>How to check a record</u></a>.
+        </p>
+      </article>
+    </div>
+  `
+  return respond(page('Agreement record', viewer, body))
+}
+
 function signInPage(env: Env, viewer: Viewer | null, error = '', next = '/'): Response {
   const providers = enabledProviders(env)
   const body = html`
     <h1>Sign in</h1>
-    <p class="sub">One account both downloads and publishes. Use whichever of these you like.</p>
+    <p class="sub">
+      One account both downloads and publishes. Use whichever of these you like. New accounts are asked to accept
+      the <a href="/terms"><u>Terms of Service</u></a>, <a href="/guidelines"><u>Community Guidelines</u></a> and
+      <a href="/privacy"><u>Privacy Policy</u></a> first. <a href="/help/accounts"><u>How sign-in works</u></a>.
+    </p>
     ${providers.length
       ? html`<div class="providers">
           ${providers.map(
@@ -789,6 +971,7 @@ function signInPage(env: Env, viewer: Viewer | null, error = '', next = '/'): Re
           >Password <span class="hint">At least 10 characters.</span>
           <input name="password" type="password" required minlength="10" autocomplete="new-password" />
         </label>
+        ${agreeBoxes()}
         <button class="primary">Create account</button>
         <span class="hint">
           There is no password reset by email yet - attach a Twitch, Google or Kick sign-in on your
@@ -802,7 +985,8 @@ function signInPage(env: Env, viewer: Viewer | null, error = '', next = '/'): Re
 
 async function uploadPage(env: Env, viewer: Viewer, error = ''): Promise<Response> {
   const seller = await env.DB.prepare('SELECT paypal_email FROM users WHERE id = ?').bind(viewer.id).first<{ paypal_email: string }>()
-  const canSell = salesOpen(env) && !!seller?.paypal_email
+  const creator = await creatorAgreement(env, viewer.id)
+  const canSell = salesOpen(env) && !!seller?.paypal_email && creator?.age === 'adult'
   const body = html`
     <section class="banner">
       <h1>Share with the community</h1>
@@ -861,7 +1045,12 @@ async function uploadPage(env: Env, viewer: Viewer, error = ''): Promise<Respons
       </label>
       ${canSell
         ? html`<label
-            >Price in ${currencyOf(env)} <span class="hint">Leave empty for a free pack. Otherwise 1.00 to 500.00.</span>
+            >Price in ${currencyOf(env)}
+            <span class="hint">
+              Leave empty for a free pack. Otherwise 1.00 to 500.00. Buyers pay exactly this. Hydracast keeps
+              ${FEE_PERCENT}% of it, PayPal's fee for the payment comes off too, and you get the rest - on a 10.00 sale,
+              about 8.16. Sales are paid out after ${HOLD_DAYS} days. <a href="/creator-terms"><u>Details</u></a>.
+            </span>
             <input name="price" inputmode="decimal" placeholder="Free" maxlength="8" />
           </label>`
         : html`<span class="hint">
@@ -870,10 +1059,30 @@ async function uploadPage(env: Env, viewer: Viewer, error = ''): Promise<Respons
               ? html`To sell packs, <a href="/account"><u>add your PayPal address</u></a> first.`
               : 'Selling is not open yet.'}
           </span>`}
+      <div class="box stack">
+        ${creator
+          ? ''
+          : html`<label class="check"
+                ><input type="checkbox" name="creator" value="yes" required />
+                <span>I have read and agree to the <a href="/creator-terms" target="_blank" rel="noopener">Creator and Seller Terms</a>, including the ${FEE_PERCENT}% platform fee on sales.</span></label
+              >
+              <label class="check"><input type="radio" name="creatorAge" value="adult" required /> <span>I am ${SELLER_AGE} or older.</span></label>
+              <label class="check"
+                ><input type="radio" name="creatorAge" value="guardian" />
+                <span>I am under ${SELLER_AGE} and my parent or guardian allows me to publish free packs.</span></label
+              >`}
+        <label class="check"
+          ><input type="checkbox" name="rules" value="yes" required />
+          <span>
+            This follows the <a href="/guidelines" target="_blank" rel="noopener">Community Guidelines</a> - nothing
+            sexual or suggestive, nothing harmful - and everything in it is mine to share.
+          </span></label
+        >
+      </div>
       <button class="primary">Send for review</button>
       <span class="hint">
-        Someone from the community looks at every pack before it is listed. Only upload work that is
-        yours to share, and nothing that is not fit for a general audience.
+        Someone from the community looks at every pack before it is listed. Breaking the rules gets a pack removed
+        and can close the account.
       </span>
     </form>
   `
@@ -893,14 +1102,13 @@ async function accountPage(env: Env, viewer: Viewer, notice = '', bad = false): 
     .bind(viewer.id)
     .first<{ email: string | null; paypal_email: string }>()
   const devices = await devicesOf(env, viewer.id)
-  const earnings = await env.DB.prepare(
-    `SELECT COUNT(*) AS sales,
-            COALESCE(SUM(CASE WHEN payout_id IS NULL THEN seller_cents ELSE 0 END), 0) AS owed,
-            COALESCE(SUM(CASE WHEN payout_id IS NOT NULL THEN seller_cents ELSE 0 END), 0) AS sent
-     FROM purchases WHERE seller_id = ? AND status = 'paid'`
+  const earnings = await sellerBalance(env, viewer.id)
+  const { results: agreements } = await env.DB.prepare(
+    `SELECT id, document, version, accepted_at, via, subject FROM agreements WHERE user_id = ? ORDER BY accepted_at DESC LIMIT 40`
   )
     .bind(viewer.id)
-    .first<{ sales: number; owed: number; sent: number }>()
+    .all<{ id: string; document: string; version: string; accepted_at: number; via: string; subject: string }>()
+  const isCreator = await creatorAgreement(env, viewer.id)
   const currency = currencyOf(env)
   const attached = new Set(identities.map((i) => i.provider))
   const offered = enabledProviders(env).filter((name) => !attached.has(name))
@@ -932,10 +1140,17 @@ async function accountPage(env: Env, viewer: Viewer, notice = '', bad = false): 
           <input name="paypal" type="email" value="${account?.paypal_email ?? ''}" placeholder="you@example.com" />
         </label>
         <span class="hint">
-          ${earnings?.sales ?? 0} sale(s) - ${money(earnings?.owed ?? 0, currency)} waiting to be paid out,
-          ${money(earnings?.sent ?? 0, currency)} paid so far. From each sale PayPal's fee and the site's
-          commission are taken off first.
+          ${earnings.sales} sale${earnings.sales === 1 ? '' : 's'} - ${money(earnings.available, currency)} ready to pay out,
+          ${money(earnings.held, currency)} still in the ${HOLD_DAYS}-day hold, ${money(earnings.sent, currency)} paid so far.
+          From each sale Hydracast keeps ${FEE_PERCENT}% and PayPal's fee comes off; payouts go out once at least
+          ${money(MIN_PAYOUT_CENTS, currency)} is ready. <a href="/creator-terms"><u>How payouts work</u></a>.
         </span>
+        ${isCreator?.age === 'adult'
+          ? ''
+          : html`<label class="check"
+              ><input type="checkbox" name="adult" value="yes" />
+              <span>I am ${SELLER_AGE} or older, this PayPal account is mine, and I agree to the <a href="/creator-terms" target="_blank" rel="noopener">Creator and Seller Terms</a>, including the ${FEE_PERCENT}% platform fee.</span></label
+            >`}
         <button>Save PayPal address</button>
         <a class="hint" href="/orders"><u>See every sale and purchase</u></a>
       </form>
@@ -952,6 +1167,24 @@ async function accountPage(env: Env, viewer: Viewer, notice = '', bad = false): 
             )
           : html`<p class="hint">None yet. In Hydracast, open <b>Account</b> and press <b>Sign in</b>.</p>`}
       </div>
+    </div>
+    <h2>Your agreements</h2>
+    <div class="box">
+      ${agreements.length
+        ? html`<table class="money">
+            <tr><th>Document</th><th>Version</th><th>Accepted</th><th>How</th><th></th></tr>
+            ${agreements.map(
+              (a) => html`<tr>
+                <td>${DOCS[a.document as DocId]?.title ?? a.document}${a.subject ? html` <span class="hint">for <a href="/packs/${a.subject}"><u>a pack</u></a></span>` : ''}</td>
+                <td>${a.version}</td>
+                <td>${new Date(a.accepted_at).toISOString().slice(0, 16).replace('T', ' ')} UTC</td>
+                <td>${a.via === 'signup' ? 'Signing up' : a.via === 'upload' ? 'Publishing' : a.via === 'payouts' ? 'Getting paid' : 'On the site'}</td>
+                <td class="n"><a href="/account/agreements/${a.id}"><u>Signed record</u></a></td>
+              </tr>`
+            )}
+          </table>`
+        : html`<p class="hint">None yet.</p>`}
+      <p class="hint">Each record is signed by the site, so it can be checked later. <a href="/legal"><u>How</u></a>.</p>
     </div>
     <h2>Your packs</h2>
     ${packs.length
@@ -1015,6 +1248,7 @@ async function adminPage(env: Env, viewer: Viewer, notice = ''): Promise<Respons
           )}
         </div>`
       : html`<div class="empty">Nothing is waiting.</div>`}
+    ${await reportsSection(env)}
     ${await payoutsSection(env)}
   `
   return respond(page('Review', viewer, body, notice ? { text: notice } : undefined))
@@ -1052,9 +1286,13 @@ async function signUp(request: Request, env: Env): Promise<Response> {
     return signInPage(env, null, 'Choose a password of at least 10 characters.', next)
   }
   if (!cleanName(name, '')) return signInPage(env, null, 'Choose a name to show on your packs.', next)
+  if (form.get('agree') !== 'yes' || form.get('age') !== 'yes') {
+    return signInPage(env, null, 'To make an account, tick both boxes to accept the terms and confirm your age.', next)
+  }
   const taken = await env.DB.prepare('SELECT 1 FROM users WHERE email = ?').bind(email).first()
   if (taken) return signInPage(env, null, 'There is already an account with that email. Sign in instead.', next)
   const id = await createUser(env, name, '', email, await hashPassword(password))
+  await recordAgreement(request, env, id, REQUIRED, 'signup')
   return redirect(next, [['set-cookie', await startSession(request, env, id)]])
 }
 
@@ -1185,12 +1423,20 @@ async function upload(request: Request, env: Env, viewer: Viewer): Promise<Respo
   const description = (pack?.description ?? String(form.get('description') ?? '')).trim().slice(0, 1000)
   if (!name) return uploadPage(env, viewer, 'Give the pictures a name.')
 
-  // A price is only taken from someone who can be paid for it.
+  // Every upload is vouched for, and the creator terms are accepted once.
+  if (form.get('rules') !== 'yes') return uploadPage(env, viewer, 'Confirm that the pack follows the Community Guidelines and is yours to share.')
+  const accepted = await creatorAgreement(env, viewer.id)
+  const age = String(form.get('creatorAge') ?? '')
+  if (!accepted && (form.get('creator') !== 'yes' || (age !== 'adult' && age !== 'guardian'))) {
+    return uploadPage(env, viewer, 'Accept the Creator and Seller Terms and say which age applies to you before publishing.')
+  }
+
+  // A price is only taken from an adult who can be paid for it.
   const seller = await env.DB.prepare('SELECT paypal_email FROM users WHERE id = ?').bind(viewer.id).first<{ paypal_email: string }>()
   const price = parsePrice(String(form.get('price') ?? ''))
   if (price === null) return uploadPage(env, viewer, 'The price has to be empty, or between 1.00 and 500.00.')
-  if (price > 0 && (!salesOpen(env) || !seller?.paypal_email)) {
-    return uploadPage(env, viewer, 'Add your PayPal address on your account page before selling a pack.')
+  if (price > 0 && (!salesOpen(env) || !seller?.paypal_email || (accepted?.age ?? age) !== 'adult')) {
+    return uploadPage(env, viewer, `Selling needs you to be ${SELLER_AGE} or older, with your PayPal address on your account page.`)
   }
 
   // Every kind ticked, in the order they are offered; a pack that names none
@@ -1239,6 +1485,9 @@ async function upload(request: Request, env: Env, viewer: Viewer): Promise<Respo
       pack ? 1 : 0
     )
     .run()
+  if (!accepted) await recordAgreement(request, env, viewer.id, ['creator'], 'upload', { age: age as 'adult' | 'guardian' })
+  // The creator's word that this pack follows the rules, kept with the pack's id.
+  await recordAgreement(request, env, viewer.id, ['guidelines'], 'upload', { subject: id })
   return redirect(`/packs/${id}?sent=1`)
 }
 
@@ -1302,6 +1551,133 @@ async function removePack(env: Env, viewer: Viewer, id: string): Promise<Respons
   }
   const said = `${pack.name} was ${done}.`
   return viewer.id === pack.owner_id ? accountPage(env, viewer, said) : adminPage(env, viewer, said)
+}
+
+/* -------------------------------------------------------------- reports ---*/
+
+const REPORT_REASONS: Record<string, string> = {
+  sexual: 'Sexual or suggestive content, or nudity',
+  minors: 'Anything sexualising or endangering children',
+  hate: 'Hate or harassment',
+  violence: 'Violence, gore or self-harm',
+  illegal: 'Something illegal',
+  copyright: 'It uses my work, or someone else\'s, without permission',
+  harmful: 'It does something harmful - malware, tracking, redirects',
+  misleading: 'It is not what its page says, or it is spam',
+  other: 'Something else'
+}
+/** The reasons looked at first. */
+const URGENT = new Set(['minors', 'sexual', 'illegal', 'harmful'])
+
+function reportPage(viewer: Viewer | null, pack: PackRow, error = ''): Response {
+  const body = html`
+    <div class="box narrow">
+      <h1>Report ${pack.name}</h1>
+      <p class="sub">
+        Reports go straight to the people who review packs. Tell us what is wrong and we will look at it - serious
+        reports first. If you are reporting your own work being copied, say so and give us a way to check.
+      </p>
+      <form class="stack" method="post" action="/packs/${pack.id}/report">
+        <fieldset>
+          <legend>What is wrong with it?</legend>
+          ${Object.entries(REPORT_REASONS).map(
+            ([id, label]) => html`<label class="check"><input type="radio" name="reason" value="${id}" required /> <span>${label}</span></label>`
+          )}
+        </fieldset>
+        <label>Anything else we should know <span class="hint">Optional. Where in the pack, what it does, who owns the work.</span>
+          <textarea name="details" rows="4" maxlength="1500"></textarea>
+        </label>
+        <button class="primary">Send the report</button>
+        <span class="hint">
+          ${viewer ? 'Your account is noted with the report, but never shown to the creator.' : 'You do not need an account to report a pack.'}
+          See the <a href="/guidelines"><u>Community Guidelines</u></a>.
+        </span>
+      </form>
+    </div>
+  `
+  return respond(page(`Report ${pack.name}`, viewer, body, error ? { text: error, bad: true } : undefined), error ? 400 : 200)
+}
+
+async function submitReport(request: Request, env: Env, viewer: Viewer | null, id: string): Promise<Response> {
+  const pack = await getPack(env, id)
+  if (!pack || pack.status !== 'approved') return notFound(viewer)
+  const form = await request.formData()
+  const reason = String(form.get('reason') ?? '')
+  if (!REPORT_REASONS[reason]) return reportPage(viewer, pack, 'Choose what is wrong with the pack.')
+  // A handful an hour from one place is plenty; more is someone flooding the queue.
+  const ip = request.headers.get('cf-connecting-ip') ?? ''
+  const key = `report:${viewer?.id ?? ip}`
+  const locked = await throttled(env, key)
+  if (locked) return reportPage(viewer, pack, 'You have sent a lot of reports just now. Try again in a little while.')
+  await noteFailure(env, key)
+  await env.DB.prepare('INSERT INTO reports (id, pack_id, reporter_id, reason, details, ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .bind(crypto.randomUUID(), id, viewer?.id ?? null, reason, String(form.get('details') ?? '').trim().slice(0, 1500), ip, Date.now())
+    .run()
+  return packPage(env, pack, viewer, 'Thank you - your report was sent to the reviewers.')
+}
+
+interface ReportRow {
+  id: string
+  pack_id: string
+  reason: string
+  details: string
+  created_at: number
+  pack_name: string
+  owner_name: string
+  reports: number
+}
+
+async function reportsSection(env: Env): Promise<Safe> {
+  const { results } = await env.DB.prepare(
+    `SELECT reports.id, reports.pack_id, reports.reason, reports.details, reports.created_at, packs.name AS pack_name,
+       users.name AS owner_name, (SELECT COUNT(*) FROM reports r WHERE r.pack_id = reports.pack_id AND r.status = 'open') AS reports
+     FROM reports JOIN packs ON packs.id = reports.pack_id JOIN users ON users.id = packs.owner_id
+     WHERE reports.status = 'open' ORDER BY reports.created_at ASC LIMIT 100`
+  ).all<ReportRow>()
+  const sorted = [...results].sort((a, b) => Number(URGENT.has(b.reason)) - Number(URGENT.has(a.reason)))
+  return html`
+    <h2>Reports</h2>
+    ${sorted.length
+      ? html`<div class="rows">
+          ${sorted.map(
+            (r) => html`<div class="row">
+              <img class="thumb" src="/packs/${r.pack_id}/preview" alt="" />
+              <div class="grow">
+                <a href="/packs/${r.pack_id}"><b>${r.pack_name}</b></a> by ${r.owner_name}
+                ${URGENT.has(r.reason) ? html`<span class="status rejected">urgent</span>` : ''}
+                <div class="hint">${REPORT_REASONS[r.reason] ?? r.reason} - ${day(r.created_at)} - ${r.reports} open report${r.reports === 1 ? '' : 's'} on this pack</div>
+                ${r.details ? html`<div class="hint">"${r.details}"</div>` : ''}
+              </div>
+              <form method="post" action="/admin/reports/${r.id}">
+                <button name="action" value="dismiss">Dismiss</button>
+                <button name="action" value="remove" class="danger">Remove the pack</button>
+              </form>
+            </div>`
+          )}
+        </div>`
+      : html`<div class="empty">No open reports.</div>`}
+  `
+}
+
+/** Dismisses a report, or takes the pack down and closes every report on it. */
+async function handleReport(request: Request, env: Env, viewer: Viewer, id: string): Promise<Response> {
+  const action = String((await request.formData()).get('action') ?? '')
+  const report = await env.DB.prepare('SELECT pack_id, reason FROM reports WHERE id = ?').bind(id).first<{ pack_id: string; reason: string }>()
+  if (!report) return adminPage(env, viewer, 'That report has gone.')
+  const now = Date.now()
+  if (action === 'remove') {
+    await env.DB.batch([
+      env.DB.prepare("UPDATE packs SET status = 'rejected', reason = ?, reviewed_at = ? WHERE id = ?").bind(
+        `Removed after a report: ${REPORT_REASONS[report.reason] ?? report.reason}. See the Community Guidelines.`,
+        now,
+        report.pack_id
+      ),
+      env.DB.prepare("UPDATE reports SET status = 'removed', handled_at = ? WHERE pack_id = ? AND status = 'open'").bind(now, report.pack_id)
+    ])
+    return adminPage(env, viewer, 'The pack was taken down and its reports closed. Refund any buyers from their orders if it was sold.')
+  }
+  await env.DB.prepare("UPDATE reports SET status = 'dismissed', handled_at = ? WHERE id = ?").bind(now, id).run()
+  return adminPage(env, viewer, 'The report was dismissed.')
 }
 
 async function review(request: Request, env: Env, viewer: Viewer, id: string): Promise<Response> {
@@ -1687,10 +2063,10 @@ async function finishPurchase(request: Request, env: Env, viewer: Viewer, id: st
   }
   const split = splitSale(env, purchase.price_cents, captured.feeCents)
   await env.DB.prepare(
-    `UPDATE purchases SET status = 'paid', paid_at = ?, fee_cents = ?, commission_cents = ?, tax_cents = ?, seller_cents = ?
+    `UPDATE purchases SET status = 'paid', paid_at = ?, fee_cents = ?, commission_cents = ?, tax_cents = ?, seller_cents = ?, paypal_capture = ?
      WHERE id = ? AND status = 'created'`
   )
-    .bind(Date.now(), split.fee, split.commission, split.tax, split.seller, id)
+    .bind(Date.now(), split.fee, split.commission, split.tax, split.seller, captured.captureId, id)
     .run()
   return redirect(`/library?bought=${pack.id}`)
 }
@@ -1790,7 +2166,7 @@ async function ordersPage(env: Env, viewer: Viewer): Promise<Response> {
  * One order on a page of its own, to keep or print. The buyer sees what they
  * paid; the seller and reviewers also see how the price was divided.
  */
-async function orderPage(env: Env, viewer: Viewer, id: string): Promise<Response> {
+async function orderPage(env: Env, viewer: Viewer, id: string, notice = '', bad = false): Promise<Response> {
   const order = await env.DB.prepare(`SELECT ${ORDER_COLUMNS} WHERE purchases.id = ? AND purchases.status != 'created'`)
     .bind(id)
     .first<OrderRow>()
@@ -1821,37 +2197,91 @@ async function orderPage(env: Env, viewer: Viewer, id: string): Promise<Response
             <table class="money">
               <tr><td>Price</td><td class="n">${money(order.price_cents, currency)}</td></tr>
               <tr><td>PayPal fee</td><td class="n">- ${money(order.fee_cents, currency)}</td></tr>
-              <tr><td>Hydracast commission</td><td class="n">- ${money(order.commission_cents, currency)}</td></tr>
+              <tr><td>Hydracast platform fee (${FEE_PERCENT}%)</td><td class="n">- ${money(order.commission_cents, currency)}</td></tr>
               <tr><td>Tax held back</td><td class="n">- ${money(order.tax_cents, currency)}</td></tr>
               <tr><td><b>Seller's earnings</b></td><td class="n"><b>${money(order.seller_cents, currency)}</b></td></tr>
               <tr><td>Paid out to the seller</td><td class="n">${order.payout_id ? 'yes' : 'not yet'}</td></tr>
             </table>`
         : ''}
+      ${viewer.admin && order.status === 'paid'
+        ? html`<form class="stack gap-top" method="post" action="/orders/${order.id}/refund">
+            <label>Refund this sale <input name="reason" maxlength="200" placeholder="Reason - shown on the seller's statement" /></label>
+            <button class="danger">Refund ${money(order.price_cents, currency)} through PayPal</button>
+          </form>`
+        : ''}
       <p class="hint gap-top">
-        Use your browser's Print to keep a copy. <a href="/orders"><u>All orders</u></a>
+        Use your browser's Print to keep a copy. Refunds are explained in the <a href="/terms"><u>Terms of Service</u></a>.
+        <a href="/orders"><u>All orders</u></a>
       </p>
     </div>
   `
-  return respond(page(`Order ${orderNumber(order.id)}`, viewer, body))
+  return respond(page(`Order ${orderNumber(order.id)}`, viewer, body, notice ? { text: notice, bad } : undefined), bad ? 400 : 200)
 }
 
 /* -------------------------------------------------------------- payouts ---*/
+
+/**
+ * A sale can be paid out once it is HOLD_DAYS old - room for refunds and
+ * disputes first - and a seller is paid once what is ready reaches
+ * MIN_PAYOUT_CENTS. Money owed back from a sale refunded after it was paid
+ * out comes off the next payout.
+ */
+const holdCutoff = (): number => Date.now() - HOLD_DAYS * 86400_000
+
+interface Balance {
+  sales: number
+  /** Ready to pay: sales past the hold, less anything owed back. */
+  available: number
+  /** Sales still inside the hold. */
+  held: number
+  sent: number
+}
+
+async function sellerBalance(env: Env, sellerId: string): Promise<Balance> {
+  const cutoff = holdCutoff()
+  const [sales, back] = await env.DB.batch<Record<string, number>>([
+    env.DB.prepare(
+      `SELECT COUNT(*) AS sales,
+         COALESCE(SUM(CASE WHEN payout_id IS NULL AND paid_at <= ?2 THEN seller_cents ELSE 0 END), 0) AS ready,
+         COALESCE(SUM(CASE WHEN payout_id IS NULL AND paid_at > ?2 THEN seller_cents ELSE 0 END), 0) AS held,
+         COALESCE(SUM(CASE WHEN payout_id IS NOT NULL THEN seller_cents ELSE 0 END), 0) AS sent
+       FROM purchases WHERE seller_id = ?1 AND status = 'paid'`
+    ).bind(sellerId, cutoff),
+    env.DB.prepare('SELECT COALESCE(SUM(cents), 0) AS owed FROM adjustments WHERE seller_id = ? AND payout_id IS NULL').bind(sellerId)
+  ])
+  const row = sales.results[0] ?? {}
+  return {
+    sales: row.sales ?? 0,
+    available: Math.max(0, (row.ready ?? 0) + (back.results[0]?.owed ?? 0)),
+    held: row.held ?? 0,
+    sent: row.sent ?? 0
+  }
+}
 
 interface Owed {
   seller_id: string
   name: string
   paypal_email: string
   sales: number
-  owed: number
+  ready: number
+  held: number
+  back: number
 }
 
+/** Every seller with money waiting, ready or held, and what each could be paid now. */
 const owedSellers = (env: Env): Promise<Owed[]> =>
   env.DB.prepare(
-    `SELECT purchases.seller_id, users.name, users.paypal_email, COUNT(*) AS sales, SUM(purchases.seller_cents) AS owed
-     FROM purchases JOIN users ON users.id = purchases.seller_id
-     WHERE purchases.status = 'paid' AND purchases.payout_id IS NULL
-     GROUP BY purchases.seller_id HAVING owed > 0 ORDER BY owed DESC`
+    `SELECT users.id AS seller_id, users.name, users.paypal_email,
+       (SELECT COUNT(*) FROM purchases p WHERE p.seller_id = users.id AND p.status = 'paid' AND p.payout_id IS NULL) AS sales,
+       (SELECT COALESCE(SUM(seller_cents), 0) FROM purchases p WHERE p.seller_id = users.id AND p.status = 'paid' AND p.payout_id IS NULL AND p.paid_at <= ?1) AS ready,
+       (SELECT COALESCE(SUM(seller_cents), 0) FROM purchases p WHERE p.seller_id = users.id AND p.status = 'paid' AND p.payout_id IS NULL AND p.paid_at > ?1) AS held,
+       (SELECT COALESCE(SUM(cents), 0) FROM adjustments a WHERE a.seller_id = users.id AND a.payout_id IS NULL) AS back
+     FROM users
+     WHERE EXISTS (SELECT 1 FROM purchases p WHERE p.seller_id = users.id AND p.status = 'paid' AND p.payout_id IS NULL)
+        OR EXISTS (SELECT 1 FROM adjustments a WHERE a.seller_id = users.id AND a.payout_id IS NULL)
+     ORDER BY ready DESC`
   )
+    .bind(holdCutoff())
     .all<Owed>()
     .then((r) => r.results)
 
@@ -1867,25 +2297,31 @@ async function payoutsSection(env: Env): Promise<Safe> {
     <h2>Sales and payouts</h2>
     <p class="hint">
       All sales so far: ${money(totals?.gross ?? 0, currency)} taken, ${money(totals?.fees ?? 0, currency)} in PayPal
-      fees, ${money(totals?.commission ?? 0, currency)} commission, ${money(totals?.tax ?? 0, currency)} tax held back.
-      Paying a seller sends what their sales have earned to their PayPal address, from the site's PayPal balance.
+      fees, ${money(totals?.commission ?? 0, currency)} kept as the ${FEE_PERCENT}% platform fee,
+      ${money(totals?.tax ?? 0, currency)} tax held back. A sale can be paid out ${HOLD_DAYS} days after it was made,
+      once a seller has at least ${money(MIN_PAYOUT_CENTS, currency)} ready. The Creator and Seller Terms promise a
+      payout at least once a month.
     </p>
     ${sellers.length
       ? html`<table class="money">
-          <tr><th>Seller</th><th>PayPal</th><th class="n">Sales</th><th class="n">Owed</th><th></th></tr>
-          ${sellers.map(
-            (seller) => html`<tr>
+          <tr><th>Seller</th><th>PayPal</th><th class="n">Unpaid sales</th><th class="n">Held</th><th class="n">Owed back</th><th class="n">Ready</th><th></th></tr>
+          ${sellers.map((seller) => {
+            const ready = Math.max(0, seller.ready + seller.back)
+            const payable = !!seller.paypal_email && ready >= MIN_PAYOUT_CENTS
+            return html`<tr>
               <td>${seller.name}</td>
               <td>${seller.paypal_email || 'not set'}</td>
               <td class="n">${seller.sales}</td>
-              <td class="n">${money(seller.owed, currency)}</td>
+              <td class="n">${money(seller.held, currency)}</td>
+              <td class="n">${money(-seller.back, currency)}</td>
+              <td class="n">${money(ready, currency)}</td>
               <td class="n">
                 <form method="post" action="/admin/payouts/${seller.seller_id}">
-                  <button class="primary" ${seller.paypal_email ? '' : 'disabled'}>Pay</button>
+                  <button class="primary" ${payable ? '' : 'disabled'}>Pay</button>
                 </form>
               </td>
             </tr>`
-          )}
+          })}
         </table>`
       : html`<div class="empty">Nobody is owed anything.</div>`}
   `
@@ -1895,20 +2331,33 @@ async function payOut(env: Env, viewer: Viewer, sellerId: string): Promise<Respo
   const seller = (await owedSellers(env)).find((s) => s.seller_id === sellerId)
   if (!seller) return adminPage(env, viewer, 'That seller is not owed anything.')
   if (!seller.paypal_email) return adminPage(env, viewer, `${seller.name} has not set a PayPal address.`)
+  if (seller.ready + seller.back < MIN_PAYOUT_CENTS) {
+    return adminPage(env, viewer, `${seller.name} has less than ${money(MIN_PAYOUT_CENTS, currencyOf(env))} ready to be paid.`)
+  }
 
-  // The sales are claimed for this payout before any money moves, so pressing
-  // Pay twice finds nothing left to pay the second time.
+  // The sales past the hold, and anything owed back, are claimed for this
+  // payout before any money moves, so pressing Pay twice finds nothing left.
   const payout = crypto.randomUUID()
-  await env.DB.prepare(
-    "UPDATE purchases SET payout_id = ? WHERE seller_id = ? AND status = 'paid' AND payout_id IS NULL"
-  )
-    .bind(payout, sellerId)
-    .run()
-  const claimed = await env.DB.prepare('SELECT COALESCE(SUM(seller_cents), 0) AS total FROM purchases WHERE payout_id = ?')
-    .bind(payout)
-    .first<{ total: number }>()
-  const amount = claimed?.total ?? 0
-  if (amount <= 0) return adminPage(env, viewer, 'That seller is not owed anything.')
+  await env.DB.batch([
+    env.DB.prepare(
+      "UPDATE purchases SET payout_id = ? WHERE seller_id = ? AND status = 'paid' AND payout_id IS NULL AND paid_at <= ?"
+    ).bind(payout, sellerId, holdCutoff()),
+    env.DB.prepare('UPDATE adjustments SET payout_id = ? WHERE seller_id = ? AND payout_id IS NULL').bind(payout, sellerId)
+  ])
+  const [sales, back] = await env.DB.batch<{ total: number }>([
+    env.DB.prepare('SELECT COALESCE(SUM(seller_cents), 0) AS total FROM purchases WHERE payout_id = ?').bind(payout),
+    env.DB.prepare('SELECT COALESCE(SUM(cents), 0) AS total FROM adjustments WHERE payout_id = ?').bind(payout)
+  ])
+  const amount = (sales.results[0]?.total ?? 0) + (back.results[0]?.total ?? 0)
+  const release = (): Promise<unknown> =>
+    env.DB.batch([
+      env.DB.prepare('UPDATE purchases SET payout_id = NULL WHERE payout_id = ?').bind(payout),
+      env.DB.prepare('UPDATE adjustments SET payout_id = NULL WHERE payout_id = ?').bind(payout)
+    ])
+  if (amount < MIN_PAYOUT_CENTS) {
+    await release()
+    return adminPage(env, viewer, `${seller.name} has less than ${money(MIN_PAYOUT_CENTS, currencyOf(env))} ready to be paid.`)
+  }
 
   const record = (status: string, batch: string): Promise<unknown> =>
     env.DB.prepare(
@@ -1922,11 +2371,53 @@ async function payOut(env: Env, viewer: Viewer, sellerId: string): Promise<Respo
     return adminPage(env, viewer, `${money(amount, currencyOf(env))} sent to ${seller.name}.`)
   } catch (err) {
     // Nothing left PayPal, so the sales go back to being owed.
-    await env.DB.prepare('UPDATE purchases SET payout_id = NULL WHERE payout_id = ?').bind(payout).run()
+    await release()
     await record('failed', '')
     return adminPage(env, viewer, `The payout to ${seller.name} failed: ${(err as Error).message}`)
   }
 }
+
+/**
+ * Refunds a sale through PayPal. The buyer loses the pack; the seller's share
+ * is not paid - or, if it already was, is taken from their next payout.
+ */
+async function refundSale(request: Request, env: Env, viewer: Viewer, id: string): Promise<Response> {
+  const purchase = await env.DB.prepare('SELECT * FROM purchases WHERE id = ?').bind(id).first<{
+    id: string
+    seller_id: string
+    status: string
+    paypal_capture: string
+    price_cents: number
+    seller_cents: number
+    payout_id: string | null
+  }>()
+  if (!purchase) return notFound(viewer)
+  if (purchase.status !== 'paid') return orderPage(env, viewer, id, 'This sale is not a completed payment, so there is nothing to refund.', true)
+  if (!purchase.paypal_capture) {
+    return orderPage(env, viewer, id, 'This sale was made before refunds were recorded here - refund it from the PayPal dashboard, then mark it there.', true)
+  }
+  const reason = String((await request.formData()).get('reason') ?? '').trim().slice(0, 200) || 'Refunded'
+  const refused = await refundCapture(env, purchase.paypal_capture, purchase.id, reason)
+  if (refused) return orderPage(env, viewer, id, `PayPal did not refund it: ${refused}`, true)
+  const statements = [
+    env.DB.prepare("UPDATE purchases SET status = 'refunded', refunded_at = ? WHERE id = ? AND status = 'paid'").bind(Date.now(), id)
+  ]
+  if (purchase.payout_id && purchase.seller_cents > 0) {
+    statements.push(
+      env.DB.prepare('INSERT INTO adjustments (id, seller_id, cents, purchase_id, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)').bind(
+        crypto.randomUUID(),
+        purchase.seller_id,
+        -purchase.seller_cents,
+        purchase.id,
+        `Refund of ${orderNumber(purchase.id)}: ${reason}`,
+        Date.now()
+      )
+    )
+  }
+  await env.DB.batch(statements)
+  return orderPage(env, viewer, id, `Refunded ${money(purchase.price_cents, currencyOf(env))}. The pack has left the buyer's library.`)
+}
+
 
 /* -------------------------------------------------------- linking the app ---*/
 
@@ -1944,6 +2435,11 @@ async function linkPage(env: Env, viewer: Viewer, code: string, error = ''): Pro
           <input type="hidden" name="code" value="${link.code}" />
           <button class="primary">Yes, sign it in</button>
           <a class="btn" href="/account">No, cancel</a>
+          <span class="hint">
+            That PC gets a key of its own for your account - never your password - kept encrypted on it. You can sign
+            it out from your account page at any time. Use of Hydracast on it is covered by the
+            <a href="/terms"><u>Terms of Service</u></a> you accepted. <a href="/help/accounts"><u>How this works</u></a>.
+          </span>
         </form>
       `
     : html`
@@ -1990,6 +2486,18 @@ const NO_STORAGE = {
 
 export default {
   async fetch(request: Request, bound: Env, ctx: ExecutionContext): Promise<Response> {
+    const response = await route(request, bound, ctx)
+    // Over HTTPS, browsers are told never to use anything else for this site.
+    if (new URL(request.url).protocol !== 'https:') return response
+    const secured = new Response(response.body, response)
+    secured.headers.set('strict-transport-security', 'max-age=31536000; includeSubDomains')
+    if (!secured.headers.has('x-content-type-options')) secured.headers.set('x-content-type-options', 'nosniff')
+    return secured
+  }
+}
+
+async function route(request: Request, bound: Env, ctx: ExecutionContext): Promise<Response> {
+  {
     const env: Env = bound.PACKS ? bound : { ...bound, PACKS: NO_STORAGE }
     const url = new URL(request.url)
     const path = url.pathname.replace(/\/+$/, '') || '/'
@@ -2011,7 +2519,28 @@ export default {
     const viewer = await currentViewer(request, env)
     const signInFirst = (): Response => redirect(`/signin?next=${encodeURIComponent(path)}`)
 
+    // The legal pages are for everyone, signed in or not, agreed or not.
     if (method === 'GET') {
+      const doc = Object.values(DOCS).find((d) => d.path === path)
+      if (doc) return legalPage(viewer, doc)
+      if (path === '/help/accounts') return helpPage(viewer)
+      if (path === '/legal') return legalIndex(env, viewer)
+    }
+    // Someone signed in who has not accepted the current terms can do nothing
+    // else until they have - whether the account is new or the terms changed.
+    if (viewer && !viewer.agreed && path !== '/signout') {
+      if (method === 'POST' && path === '/agree') {
+        if (!sameOrigin(request)) return new Response('This form was not sent from the site.', { status: 403 })
+        return agree(request, env, viewer)
+      }
+      const next = safeNext(path === '/agree' ? url.searchParams.get('next') : `${path}${url.search}`)
+      return path === '/agree' && method === 'GET' ? agreePage(env, viewer, next) : redirect(`/agree?next=${encodeURIComponent(next)}`)
+    }
+
+    if (method === 'GET') {
+      if (path === '/agree') return redirect(safeNext(url.searchParams.get('next')))
+      const record = /^\/account\/agreements\/([0-9a-f-]{36})$/.exec(path)
+      if (record) return viewer ? receiptPage(env, viewer, record[1]) : signInFirst()
       if (path === '/') return landing(env, viewer)
       if (path === '/packs') return browse(request, env, viewer)
       if (path === '/orders') return viewer ? ordersPage(env, viewer) : signInFirst()
@@ -2042,6 +2571,11 @@ export default {
 
       const art = /^\/packs\/([0-9a-f-]{36})\/graphics(?:\/(\d{1,3}))?$/.exec(path)
       if (art) return packGraphics(env, viewer, art[1], art[2], ctx)
+      const reporting = /^\/packs\/([0-9a-f-]{36})\/report$/.exec(path)
+      if (reporting) {
+        const row = await getPack(env, reporting[1])
+        return row && row.status === 'approved' ? reportPage(viewer, row) : notFound(viewer)
+      }
       const pack = /^\/packs\/([0-9a-f-]{36})(\/download|\/preview|\/video)?$/.exec(path)
       if (pack) {
         if (pack[2] === '/download') return download(env, viewer, pack[1], ctx)
@@ -2063,6 +2597,9 @@ export default {
       if (path === '/signin') return signIn(request, env)
       if (path === '/signup') return signUp(request, env)
       if (path === '/signout') return redirect('/', [['set-cookie', await endSession(request, env)]])
+      // Anyone may report a pack, signed in or not.
+      const report = /^\/packs\/([0-9a-f-]{36})\/report$/.exec(path)
+      if (report) return submitReport(request, env, viewer, report[1])
       if (!viewer) return signInFirst()
 
       if (path === '/upload') return upload(request, env, viewer)
@@ -2073,8 +2610,16 @@ export default {
         return accountPage(env, { ...viewer, name }, 'Name saved.')
       }
       if (path === '/account/paypal') {
-        const paypal = normaliseEmail(String((await request.formData()).get('paypal') ?? ''))
+        const form = await request.formData()
+        const paypal = normaliseEmail(String(form.get('paypal') ?? ''))
         if (paypal && !validEmail(paypal)) return accountPage(env, viewer, 'That does not look like a PayPal address.', true)
+        // Being paid is for adults who have accepted the creator terms, and says so on the record.
+        if (paypal && (await creatorAgreement(env, viewer.id))?.age !== 'adult') {
+          if (form.get('adult') !== 'yes') {
+            return accountPage(env, viewer, `To be paid, confirm that you are ${SELLER_AGE} or older and accept the Creator and Seller Terms.`, true)
+          }
+          await recordAgreement(request, env, viewer.id, ['creator'], 'payouts', { age: 'adult' })
+        }
         await env.DB.prepare('UPDATE users SET paypal_email = ? WHERE id = ?').bind(paypal, viewer.id).run()
         return accountPage(env, viewer, paypal ? 'PayPal address saved.' : 'PayPal address removed.')
       }
@@ -2090,6 +2635,10 @@ export default {
       if (buy) return startPurchase(request, env, viewer, buy[1])
       const pay = /^\/admin\/payouts\/([0-9a-f-]{36})$/.exec(path)
       if (pay) return viewer.admin ? payOut(env, viewer, pay[1]) : forbidden(viewer)
+      const refund = /^\/orders\/([0-9a-f-]{36})\/refund$/.exec(path)
+      if (refund) return viewer.admin ? refundSale(request, env, viewer, refund[1]) : forbidden(viewer)
+      const handled = /^\/admin\/reports\/([0-9a-f-]{36})$/.exec(path)
+      if (handled) return viewer.admin ? handleReport(request, env, viewer, handled[1]) : forbidden(viewer)
       const remove = /^\/packs\/([0-9a-f-]{36})\/delete$/.exec(path)
       if (remove) return removePack(env, viewer, remove[1])
       const clip = /^\/packs\/([0-9a-f-]{36})\/video$/.exec(path)
