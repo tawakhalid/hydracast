@@ -6,6 +6,8 @@
  * reacts is CSS.
  */
 
+import { DONATE_URL } from '../../src/shared/site'
+
 /** Text that has already been made safe to put in a page. */
 export class Safe {
   constructor(readonly value: string) {}
@@ -158,6 +160,9 @@ export function page(
         <div class="about">
           <a class="brand" href="/"><img src="/logo.png" width="28" height="28" alt="" /><span>Hydracast</span></a>
           <p>From the community, to the community. A free studio for Windows, and a library of packs made and checked by the streamers who use it.</p>
+          ${DONATE_URL
+            ? html`<p>Hydracast is free. If it helps you, you can <a href="${DONATE_URL}" target="_blank" rel="noopener">support the developer</a> - optional, and appreciated.</p>`
+            : ''}
         </div>
         <div>
           <b>Hydracast</b>

@@ -22,6 +22,7 @@ import {
 } from '@shared/types'
 import type { StudioConfig } from '@shared/studio'
 import { CANVAS_PRESETS, rescaleStudio } from '@shared/studio'
+import { DONATE_URL } from '@shared/site'
 import OutputSettings from './OutputSettings'
 import StreamInfoCard from './StreamInfoCard'
 import StreamInfoModal from './StreamInfoModal'
@@ -1202,6 +1203,16 @@ export default function SettingsModal({
                 Panel visibility and arrangement live in the layout menu in the title bar - press
                 the pen to edit, then save.
               </div>
+
+              {DONATE_URL && (
+                <div className="hint" style={{ marginTop: 18 }}>
+                  Hydracast is free. If it helps you, you can{' '}
+                  <a href="#" onClick={(e) => (e.preventDefault(), void window.hydracast.openExternal(DONATE_URL))}>
+                    support the developer
+                  </a>{' '}
+                  - optional, and appreciated.
+                </div>
+              )}
             </>
           )}
         </div>

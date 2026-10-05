@@ -7,6 +7,12 @@
  */
 export const DEFAULT_SITE_URL = 'https://hydracast.space'
 
+/**
+ * Where a donation to the developer goes: a PayPal.Me link. Empty, neither the
+ * site nor the app offers one.
+ */
+export const DONATE_URL = 'https://paypal.me/tawakhalid'
+
 /** Ed25519, SPKI, base64. Replace together with the site's private key. */
 export const LICENCE_PUBLIC_KEY = 'MCowBQYDK2VwAyEAti87Dqsu9J169gMPv8s6reWzgquk7IRGvHp8XdWsJsk='
 
