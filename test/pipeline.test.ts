@@ -5,6 +5,8 @@
  *  3. Stand up an independent ffmpeg RTMP listener as "a platform".
  *  4. Relay to it in passthrough mode, then re-encode at 1500k, and confirm
  *     the bitrate the platform actually receives changes accordingly.
+ *  5. Put a link too slow for 1500k in front of the platform, and confirm the
+ *     relay notices it is falling behind, lowers its bitrate and rejoins live.
  *
  * The fake platform must be its own process: node-media-server v2 keeps a
  * single global session context, so two instances in one process cross-wire.
@@ -13,7 +15,7 @@ import { ChildProcessWithoutNullStreams, spawn } from 'child_process'
 import net from 'net'
 import { measureLatency, parseEndpoint } from '../src/main/latency'
 import { IngestServer } from '../src/main/ingest'
-import { RelayManager, buildArgs } from '../src/main/relay'
+import { RelayManager, buildArgs, reducedBitrate } from '../src/main/relay'
 import type { AppSettings, Platform } from '../src/shared/types'
 import { DEFAULT_SETTINGS, DEFAULT_VIDEO } from '../src/shared/types'
 
@@ -77,13 +79,59 @@ function startFakePlatform(port: number): {
   return { proc, rate: () => kbps, size: () => dims }
 }
 
+/**
+ * A connection to `target` that carries no more than `kbps` towards it: a
+ * home upload too small for the bitrate asked of it. What cannot be sent yet
+ * is not read, so the sender is held back exactly as a real slow link would.
+ */
+function startSlowLink(port: number, target: number, kbps: number): net.Server {
+  return net
+    .createServer((client) => {
+      const upstream = net.connect(target, '127.0.0.1')
+      const queue: Buffer[] = []
+      const perTick = (kbps * 1000) / 8 / 20
+      const timer = setInterval(() => {
+        let budget = perTick
+        while (queue.length && budget > 0) {
+          const head = queue[0]
+          if (head.length <= budget) {
+            upstream.write(head)
+            budget -= head.length
+            queue.shift()
+          } else {
+            upstream.write(head.subarray(0, budget))
+            queue[0] = head.subarray(budget)
+            budget = 0
+          }
+        }
+        if (!queue.length) client.resume()
+      }, 50)
+      client.on('data', (chunk) => {
+        queue.push(chunk)
+        client.pause()
+      })
+      upstream.pipe(client)
+      const end = (): void => {
+        clearInterval(timer)
+        client.destroy()
+        upstream.destroy()
+      }
+      client.on('close', end)
+      client.on('error', end)
+      upstream.on('close', end)
+      upstream.on('error', end)
+    })
+    .listen(port, '127.0.0.1')
+}
+
 async function main() {
   // ---- 1. argument builder ----
   const copyArgs = buildArgs(platform, 'rtmp://src/live/k', 30).join(' ')
   check('passthrough uses -c:v copy', copyArgs.includes('-c:v copy'))
 
+  const re: Platform = { ...platform, video: { ...platform.video, mode: 'reencode', videoBitrate: 1500, encoder: 'x264' } }
   const reArgs = buildArgs(
-    { ...platform, video: { ...platform.video, mode: 'reencode', videoBitrate: 1500, encoder: 'x264' } },
+    re,
     'rtmp://src/live/k',
     30
   ).join(' ')
@@ -103,6 +151,11 @@ async function main() {
     60
   ).join(' ')
   check('scale and fps become a filter chain', scaled.includes('-vf scale=1280:720,fps=30'))
+  check('a relay cut for a slow link encodes at the lower bitrate', buildArgs(re, 'rtmp://src/live/k', 30, 900).join(' ').includes('-b:v 900k'))
+  check('but never above the bitrate that was set', buildArgs(re, 'rtmp://src/live/k', 30, 9000).join(' ').includes('-b:v 1500k'))
+  check('a link carrying 85% of 6000k is cut with room to spare', reducedBitrate(6000, 0.85) === 4550, String(reducedBitrate(6000, 0.85)))
+  check('an unmeasured speed still cuts by a tenth', reducedBitrate(6000, 0) === 5400, String(reducedBitrate(6000, 0)))
+  check('a cut stops at a floor', reducedBitrate(600, 0.1) === 500, String(reducedBitrate(600, 0.1)))
 
   // ---- 2. our ingest ----
   const ingest = new IngestServer(settings)
@@ -188,6 +241,36 @@ async function main() {
     `${copyRate} kbps passthrough vs ${encRate} kbps re-encoded`
   )
   check('ffmpeg progress parsed', stats.bitrateKbps > 0, `${stats.bitrateKbps} kbps, speed ${stats.speed}x`)
+  const keptUp = ingest.backlogSeconds(throttled.id)
+  check('a relay that keeps up has almost nothing queued for it', keptUp < 2, `${keptUp.toFixed(1)}s`)
+  relays.noteBacklog(throttled.id, keptUp)
+  check('and is left alone', relays.getStats()[throttled.id].reducedKbps === 0)
+
+  // ---- 5b. the same relay over a link too slow for it ----
+  await relays.stop(throttled.id)
+  await sleep(1500)
+  const slow: Platform = { ...throttled, url: `rtmp://127.0.0.1:11940/app` }
+  relays.syncPlatforms([slow])
+  const link = startSlowLink(11940, 11938, 1000)
+  const said: string[] = []
+  relays.on('log', (_l: string, m: string) => said.push(m))
+  await relays.start(slow.id)
+  let worst = 0
+  // What the app's one-second tick does.
+  for (let i = 0; i < 75; i++) {
+    await sleep(1000)
+    ingest.poll()
+    const queued = ingest.backlogSeconds(slow.id)
+    worst = Math.max(worst, queued)
+    relays.noteBacklog(slow.id, queued)
+  }
+  stats = relays.getStats()[slow.id]
+  check('the stream queued behind a slow link is measured', worst > 5, `${worst.toFixed(1)}s at worst`)
+  check('the relay says it fell behind', said.some((m) => m.includes('behind live')))
+  check('and lowers its bitrate', stats.reducedKbps >= 500 && stats.reducedKbps < 1500, `${stats.reducedKbps}k`)
+  check('and is live again', stats.status === 'live', `${stats.status} ${stats.error ?? ''}`)
+  check('without a queue of minutes behind it', worst < 20 && stats.lagSec < 10, `${stats.lagSec}s now`)
+  link.close()
 
   // ---- 6. teardown ----
   await relays.stop(throttled.id)

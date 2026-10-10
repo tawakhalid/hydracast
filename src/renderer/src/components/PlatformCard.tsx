@@ -208,6 +208,17 @@ export default function PlatformCard({
         color={color}
       />
 
+      {isLive && ((stats?.reducedKbps ?? 0) > 0 || (stats?.lagSec ?? 0) >= 3) && (
+        <div
+          style={{ fontSize: 11, color: 'var(--warn)', margin: '8px 0 2px', lineHeight: 1.45 }}
+          title="Your upload could not carry this destination's bitrate, so the stream was falling behind live. Lower the bitrate, or press Start again to try the full one."
+        >
+          {(stats?.lagSec ?? 0) >= 3
+            ? `${Math.round(stats!.lagSec)}s behind live - the upload is not keeping up`
+            : `Sending at ${stats!.reducedKbps.toLocaleString()} kbps - the upload could not carry ${platform.video.videoBitrate.toLocaleString()}`}
+        </div>
+      )}
+
       {status === 'error' && stats?.error && (
         <div
           style={{

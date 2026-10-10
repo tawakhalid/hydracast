@@ -35,6 +35,28 @@ const SIGNIFICANT = /error|failed|unable|refused|invalid|denied|timed out|cannot
 const CONNECT_TIMEOUT_MS = 20000
 /** Heartbeat interval while a relay is still trying to connect. */
 const CONNECT_TICK_MS = 5000
+/**
+ * How many seconds of stream may wait to be sent before a relay gives up on
+ * them and rejoins live. A relay whose connection cannot carry its bitrate
+ * never drops anything by itself, so without this its audience ends up minutes
+ * and then hours behind while the unsent stream fills memory.
+ */
+const MAX_LAG_SEC = 10
+/** Passthrough has no bitrate to lower, so rejoining is all it can do; it waits longer. */
+const MAX_LAG_COPY_SEC = 30
+/** A relay is not judged until its measured speed has had time to mean something. */
+const LAG_GRACE_MS = 15000
+/** The lowest bitrate a relay is cut to by itself. */
+const MIN_REDUCED_KBPS = 500
+
+/**
+ * The bitrate to fall back to when a connection carried only `speed` of what
+ * it was given, with a tenth to spare so the relay is not sitting on the limit.
+ */
+export function reducedBitrate(bitrate: number, speed: number): number {
+  const carried = Math.min(1, Math.max(0.3, speed > 0 ? speed : 1))
+  return Math.max(MIN_REDUCED_KBPS, Math.floor((bitrate * carried * 0.9) / 50) * 50)
+}
 
 /** Resolves ffmpeg: explicit setting, then the bundled binary, then PATH. */
 export function resolveFfmpeg(settings: AppSettings): string {
@@ -59,6 +81,12 @@ function joinUrl(url: string, key: string): string {
   const k = key.trim()
   if (!k) return base
   return `${base}/${k}`
+}
+
+/** The video bitrate a relay encodes at, once any cut made for a slow connection is counted. */
+function effectiveBitrate(platform: Platform, reducedKbps: number): number {
+  const set = Math.max(100, Math.round(platform.video.videoBitrate))
+  return reducedKbps > 0 ? Math.min(set, reducedKbps) : set
 }
 
 /** Maps the encoder choice onto an ffmpeg encoder name. */
@@ -123,7 +151,13 @@ export function encoderArgs(enc: string, bitrate: number, bufsize: number, gop: 
  * per-platform target bitrate with CBR-style rate control, which is what lets
  * one 8000k source feed a 6000k Twitch and a 4000k Facebook simultaneously.
  */
-export function buildArgs(platform: Platform, sourceUrl: string, sourceFps: number): string[] {
+export function buildArgs(
+  platform: Platform,
+  sourceUrl: string,
+  sourceFps: number,
+  /** A lower bitrate to use instead of the platform's own, or 0 for none. */
+  reducedKbps = 0
+): string[] {
   const v = platform.video
   const args: string[] = [
     '-hide_banner',
@@ -143,7 +177,7 @@ export function buildArgs(platform: Platform, sourceUrl: string, sourceFps: numb
     args.push('-c:v', 'copy', '-c:a', 'copy')
   } else {
     const enc = encoderName(platform)
-    const bitrate = Math.max(100, Math.round(v.videoBitrate))
+    const bitrate = effectiveBitrate(platform, reducedKbps)
     // Kick's ingest (Amazon IVS) drops a stream that runs over its cap even
     // briefly - a full-screen stinger is enough - so its buffer is held to one
     // second, which keeps every stretch of the stream near the set rate.
@@ -197,6 +231,10 @@ interface Relay {
   wentLive: boolean
   /** Consecutive failures that never reached `live`. */
   startFailures: number
+  /** The bitrate this relay was cut to after falling behind, or 0. Lasts until the user starts it again. */
+  reducedKbps: number
+  /** Set while the relay is being restarted to rejoin live, so the exit is not taken for a failure. */
+  rejoining: boolean
 }
 
 function blankStats(platformId: string): RelayStats {
@@ -213,6 +251,8 @@ function blankStats(platformId: string): RelayStats {
     uptimeSec: 0,
     bytesSent: 0,
     reconnects: 0,
+    lagSec: 0,
+    reducedKbps: 0,
     health: 0
   }
 }
@@ -260,6 +300,8 @@ export class RelayManager extends EventEmitter {
     for (const p of platforms) {
       const existing = this.relays.get(p.id)
       if (existing) {
+        // A bitrate the user has just chosen replaces one chosen for them.
+        if (existing.platform.video.videoBitrate !== p.video.videoBitrate) existing.reducedKbps = 0
         existing.platform = p
       } else {
         this.relays.set(p.id, {
@@ -272,7 +314,9 @@ export class RelayManager extends EventEmitter {
           stderrTail: [],
           stopping: false,
           wentLive: false,
-          startFailures: 0
+          startFailures: 0,
+          reducedKbps: 0,
+          rejoining: false
         })
       }
     }
@@ -291,7 +335,12 @@ export class RelayManager extends EventEmitter {
         relay.stats.status === 'live' && relay.startedAt
           ? Math.floor((Date.now() - relay.startedAt) / 1000)
           : 0
-      out[id] = { ...relay.stats, uptimeSec: uptime, health: this.health(relay) }
+      out[id] = {
+        ...relay.stats,
+        uptimeSec: uptime,
+        reducedKbps: relay.reducedKbps,
+        health: this.health(relay)
+      }
     }
     return out
   }
@@ -308,6 +357,7 @@ export class RelayManager extends EventEmitter {
     if (s.status !== 'live') return 0
     let score = 100
     if (s.speed > 0 && s.speed < 0.98) score -= Math.min(45, (0.98 - s.speed) * 300)
+    if (s.lagSec > 2) score -= Math.min(40, s.lagSec * 4)
     if (s.droppedFrames > 0) score -= Math.min(25, s.droppedFrames / 4)
     if (s.latencyMs > 120) score -= Math.min(20, (s.latencyMs - 120) / 15)
     score -= Math.min(15, s.reconnects * 5)
@@ -323,8 +373,57 @@ export class RelayManager extends EventEmitter {
   /** A user-initiated start clears the retry budget left by an earlier failure. */
   async start(platformId: string): Promise<void> {
     const relay = this.relays.get(platformId)
-    if (relay) relay.startFailures = 0
+    if (relay) {
+      relay.startFailures = 0
+      relay.reducedKbps = 0
+    }
     await this.launch(platformId)
+  }
+
+  /**
+   * Told how many seconds of stream are queued for a relay and not yet sent.
+   *
+   * Past the limit the queue is thrown away by restarting the relay, which
+   * joins the stream again where it is now. A relay that encodes is restarted
+   * at a bitrate its connection has shown it can carry, so that it does not
+   * simply fall behind again; that lasts until the user starts it themselves.
+   */
+  noteBacklog(platformId: string, seconds: number): void {
+    const relay = this.relays.get(platformId)
+    if (!relay) return
+    const live = relay.stats.status === 'live' && !!relay.proc && !relay.stopping && !relay.rejoining
+    relay.stats.lagSec = live ? Math.round(seconds * 10) / 10 : 0
+    if (!live || Date.now() - relay.startedAt < LAG_GRACE_MS) return
+
+    const { name, video } = relay.platform
+    const copying = video.mode === 'copy'
+    if (seconds < (copying ? MAX_LAG_COPY_SEC : MAX_LAG_SEC)) return
+
+    const behind = Math.round(seconds)
+    if (copying) {
+      this.emit(
+        'log',
+        'error',
+        `${name}: ${behind}s behind live - your upload is not carrying the stream. Rejoining live; lower the bitrate at the source, or re-encode this destination at a lower one`
+      )
+    } else {
+      const from = effectiveBitrate(relay.platform, relay.reducedKbps)
+      relay.reducedKbps = reducedBitrate(from, relay.stats.speed)
+      this.emit(
+        'log',
+        'warn',
+        `${name}: ${behind}s behind live - your upload is not carrying ${from}k. Rejoining live at ${relay.reducedKbps}k until you start this destination again`
+      )
+    }
+    relay.rejoining = true
+    relay.stats.lagSec = 0
+    try {
+      // Not a polite quit: ffmpeg would first try to send everything it holds,
+      // down the very connection that is too slow to take it.
+      relay.proc?.kill('SIGKILL')
+    } catch {
+      /* already gone; the close handler takes it from here */
+    }
   }
 
   private async launch(platformId: string): Promise<void> {
@@ -358,11 +457,14 @@ export class RelayManager extends EventEmitter {
     this.setStatus(relay, 'starting')
 
     const bin = resolveFfmpeg(this.settings)
-    const args = buildArgs(platform, this.sourceUrl, this.sourceFps)
+    // The relay names itself to the ingest, which is how the stream queued for
+    // it is told apart from what is queued for the others.
+    const source = `${this.sourceUrl}?relay=${encodeURIComponent(platform.id)}`
+    const args = buildArgs(platform, source, this.sourceFps, relay.reducedKbps)
     const modeLabel =
       platform.video.mode === 'copy'
         ? 'passthrough'
-        : `${platform.video.videoBitrate}k ${encoderName(platform)}`
+        : `${effectiveBitrate(platform, relay.reducedKbps)}k ${encoderName(platform)}`
     this.emit('log', 'info', `${platform.name}: starting relay (${modeLabel})`)
 
     let proc: ChildProcessWithoutNullStreams
@@ -411,8 +513,17 @@ export class RelayManager extends EventEmitter {
       relay.stats.fps = 0
       relay.stats.speed = 0
       if (relay.stopping) {
+        relay.rejoining = false
         this.setStatus(relay, 'idle')
         this.emit('log', 'info', `${platform.name}: relay stopped`)
+        return
+      }
+
+      // Ended on purpose to drop what it had fallen behind by; straight back in.
+      if (relay.rejoining) {
+        relay.rejoining = false
+        this.setStatus(relay, 'reconnecting', 'Rejoining live')
+        relay.reconnectTimer = setTimeout(() => void this.launch(platformId), 1500)
         return
       }
 

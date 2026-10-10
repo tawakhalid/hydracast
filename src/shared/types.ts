@@ -281,6 +281,10 @@ export interface RelayStats {
   error?: string
   /** How many times this relay auto-reconnected this session. */
   reconnects: number
+  /** Seconds of stream waiting to be sent: how far behind live the audience is. */
+  lagSec: number
+  /** The bitrate this relay was cut to because its connection fell behind, or 0. */
+  reducedKbps: number
   /** 0-100 composite health score derived from speed, drops and latency. */
   health: number
 }

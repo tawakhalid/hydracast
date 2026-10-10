@@ -14,6 +14,7 @@ interface NmsSession {
   audioCodecName: string
   publishStreamPath: string
   reject: () => void
+  res?: { writableLength: number }
 }
 
 /**
@@ -27,6 +28,8 @@ export class IngestServer extends EventEmitter {
   private sessionId: string | null = null
   private publishStartedAt = 0
   private state: IngestState
+  /** The session each relay pulls the stream through, by the name it gave. */
+  private pullers = new Map<string, string>()
 
   constructor(settings: AppSettings) {
     super()
@@ -53,6 +56,23 @@ export class IngestServer extends EventEmitter {
   get localSourceUrl(): string {
     const { rtmpPort, ingestApp, ingestKey } = this.settings
     return `rtmp://127.0.0.1:${rtmpPort}/${ingestApp}/${ingestKey}`
+  }
+
+  /**
+   * Seconds of stream queued for one puller and not yet taken by it. A puller
+   * is known by the `relay` name it put on the address it pulls from.
+   *
+   * Nothing here ever drops media: a puller that reads slower than the stream
+   * arrives - a relay whose upload cannot carry its bitrate - simply has the
+   * rest held for it, without limit, and its audience falls further behind
+   * for as long as that lasts. This is the only place the queue can be seen.
+   */
+  backlogSeconds(name: string): number {
+    const id = this.pullers.get(name)
+    if (!this.nms || !id || !this.state.bitrateKbps) return 0
+    const session = this.nms.getSession(id) as NmsSession | undefined
+    const bytes = session?.res?.writableLength ?? 0
+    return (bytes * 8) / (this.state.bitrateKbps * 1000)
   }
 
   /** The address the user pastes into Streamlabs. */
@@ -119,6 +139,15 @@ export class IngestServer extends EventEmitter {
       this.emit('publish-stop')
     })
 
+    this.nms.on('postPlay', (id: string, _path: string, args?: { relay?: string }) => {
+      if (args?.relay) this.pullers.set(String(args.relay), id)
+    })
+    this.nms.on('donePlay', (id: string) => {
+      for (const [name, session] of this.pullers) {
+        if (session === id) this.pullers.delete(name)
+      }
+    })
+
     this.nms.run()
     this.state.listening = true
     this.emit(
@@ -151,6 +180,7 @@ export class IngestServer extends EventEmitter {
     }
     this.nms = null
     this.sessionId = null
+    this.pullers.clear()
     this.state = this.blankState()
     // NMS closes its listeners asynchronously; give the ports a moment to free
     // up so an immediate restart on a new port pair does not race.

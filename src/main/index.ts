@@ -517,6 +517,9 @@ async function bootServices(): Promise<void> {
 
   tickTimer = setInterval(() => {
     ingest.poll()
+    // Each relay is told how much stream is waiting for it, so one whose
+    // connection is too slow rejoins live instead of drifting ever further back.
+    for (const p of getConfig().platforms) relays.noteBacklog(p.id, ingest.backlogSeconds(p.id))
     send('snapshot', snapshot())
   }, 1000)
 }
