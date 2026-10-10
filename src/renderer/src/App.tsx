@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import type {
   ActivityEvent,
   AppConfig,
   AppSettings,
+  ArrangedColumn,
+  ArrangedGroup,
   ChatMessage,
   LayoutValues,
   LogEntry,
@@ -16,12 +18,16 @@ import type {
 } from '@shared/types'
 import {
   activeLayout,
+  arrangePanels,
+  COLUMNS_FLEX,
   DEFAULT_LAYOUT_ID,
   isLayoutDirty,
   layoutLabel,
   layoutValuesOf,
+  maxSpan,
   placePanel,
   panelsIn,
+  PANEL_REGIONS,
   PANEL_TITLES,
   totalViewers,
   uniqueLayoutName,
@@ -115,6 +121,15 @@ const MAX_CENTER_W = 900
 /** Which boundary a drag is moving. The left column absorbs the difference. */
 type ResizeEdge = 'center' | 'right'
 
+/** What a splitter and the gaps either side of it add between two columns, px. */
+const SPLITTER_SPACE = 5 + 16 * 2
+/** The least height a panel can be dragged down to, px. */
+const MIN_PANEL_H = 64
+
+const isGroup = (cell: ArrangedColumn | ArrangedGroup): cell is ArrangedGroup => 'cells' in cell
+const regionsOf = (cell: ArrangedColumn | ArrangedGroup): PanelRegion[] =>
+  isGroup(cell) ? cell.regions : [cell.region]
+
 const emptySnapshot: Snapshot = {
   ingest: {
     listening: false,
@@ -162,6 +177,16 @@ export default function App() {
   const workspaceRef = useRef<HTMLDivElement>(null)
   /** The boundary being dragged and its live width, or null when idle. */
   const [sizing, setSizing] = useState<{ edge: ResizeEdge; width: number } | null>(null)
+  /** The rows of columns, by the group they belong to, for measuring. */
+  const rowRefs = useRef(new Map<string, HTMLDivElement>())
+  /**
+   * The heights being dragged: the live `flex` of the two neighbours either
+   * side of the handle, by panel id, or by `row:` and a group for its columns.
+   */
+  const [heights, setHeights] = useState<Record<string, number> | null>(null)
+  // Held until the saved layout comes back rather than dropped on release, so
+  // the panels do not spring to their old heights for the moment in between.
+  useEffect(() => setHeights(null), [config])
   const [view, setView] = useState<View>('broadcast')
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [accountOpen, setAccountOpen] = useState(false)
@@ -907,6 +932,55 @@ export default function App() {
     window.addEventListener('pointerup', onUp)
   }
 
+  /**
+   * Drags the boundary between two things stacked on top of one another: two
+   * panels, or a stretched panel and the row of columns it lies across.
+   *
+   * The two share out what they had between them, so nothing else in the
+   * stack moves. A row of columns keeps a fixed `flex`; when one is dragged,
+   * the stretched panels beside it are rescaled instead so that it still does.
+   */
+  const startRowResize = (above: string, below: string, bands: PanelId[]) => (e: React.PointerEvent) => {
+    e.preventDefault()
+    const measure = (key: string): number =>
+      (key.startsWith('row:')
+        ? rowRefs.current.get(key.slice(4))
+        : panelRefs.current.get(key as PanelId)
+      )?.getBoundingClientRect().height ?? 0
+    const flexOf = (key: string): number =>
+      key.startsWith('row:') ? COLUMNS_FLEX : (layout.panels.find((p) => p.id === key)?.flex ?? 1)
+
+    const [ha, hb] = [measure(above), measure(below)]
+    if (ha + hb < MIN_PANEL_H * 2) return
+    const total = flexOf(above) + flexOf(below)
+    const from = e.clientY
+    const at = (y: number): Record<string, number> => {
+      const height = Math.min(ha + hb - MIN_PANEL_H, Math.max(MIN_PANEL_H, ha + y - from))
+      const share = (total * height) / (ha + hb)
+      return { [above]: share, [below]: total - share }
+    }
+
+    setHeights(at(e.clientY))
+    const onMove = (ev: PointerEvent): void => setHeights(at(ev.clientY))
+    const onUp = (ev: PointerEvent): void => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      const next = at(ev.clientY)
+      setHeights(next)
+      const row = [above, below].find((key) => key.startsWith('row:'))
+      const scale = row ? COLUMNS_FLEX / next[row] : 1
+      editLayout({
+        ...layout,
+        panels: layout.panels.map((p) => {
+          const flex = next[p.id] ?? (row && bands.includes(p.id) ? p.flex : undefined)
+          return flex === undefined ? p : { ...p, flex: Math.round(flex * scale * 1000) / 1000 }
+        })
+      })
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+  }
+
   const platforms = config?.platforms ?? []
   const layout: LayoutValues = config
     ? activeLayout(config.settings)
@@ -954,21 +1028,124 @@ export default function App() {
     )
   }
 
-  const leftPanels = config ? panelsIn(layout, 'left') : []
-  const centerPanels = config ? panelsIn(layout, 'center') : []
-  const rightPanels = config ? panelsIn(layout, 'right') : []
+  // Every column is kept while a panel is being dragged, so that an empty one
+  // is there to be dropped into.
+  const arranged = arrangePanels(layout, !!drag)
+  const nothingShown = layout.panels.every((p) => !p.visible)
 
-  /** Renders a region's panels with the drop indicator at the pending index. */
-  const withDropLine = (panels: PanelState[], region: PanelRegion): JSX.Element[] => {
-    const out: JSX.Element[] = []
+  /**
+   * The handle between two things stacked on one another, or nothing where
+   * there is no height to share out: beside a rolled-up panel, or mid-drag.
+   */
+  const heightHandle = (above: string, below: string, bands: PanelId[] = []): JSX.Element | null => {
+    const rolledUp = (key: string): boolean =>
+      !key.startsWith('row:') && !!layout.panels.find((p) => p.id === key)?.collapsed
+    if (drag || rolledUp(above) || rolledUp(below)) return null
+    const dragging = !!heights && above in heights && below in heights
+    return (
+      <div
+        key={`height-${above}-${below}`}
+        className={`hsplit ${dragging ? 'dragging' : ''}`}
+        onPointerDown={startRowResize(above, below, bands)}
+        title="Drag to resize"
+      />
+    )
+  }
+
+  /**
+   * Renders a column's panels: with the drop indicator at the pending index
+   * while one is being dragged, and a height handle between each pair otherwise.
+   */
+  const withDropLine = (panels: PanelState[], region: PanelRegion): (JSX.Element | null)[] => {
+    const out: (JSX.Element | null)[] = []
     const showAt = drag && drag.region === region ? drag.index : -1
     const rest = panels.filter((p) => p.id !== drag?.id)
 
     rest.forEach((panel, i) => {
       if (i === showAt) out.push(<div key={`drop-${i}`} className="drop-line" />)
+      if (i > 0) out.push(heightHandle(rest[i - 1].id, panel.id))
       out.push(renderPanel(panel))
     })
     if (showAt >= rest.length) out.push(<div key="drop-end" className="drop-line" />)
+    return out
+  }
+
+  /** The width a cell is held to when it is not the one taking up the slack. */
+  const widthOf = (cell: ArrangedColumn | ArrangedGroup): number => {
+    // A group is as wide as the columns it covers, including one emptied by
+    // stretching: the panel stretched out of it still lies across its width.
+    return regionsOf(cell).reduce(
+      (sum, region, i) => sum + (region === 'center' ? centerWidth : chatWidth) + (i ? SPLITTER_SPACE : 0),
+      0
+    )
+  }
+
+  /** Renders columns side by side, with the boundary between each pair draggable. */
+  const renderRow = (group: ArrangedGroup, name: string): JSX.Element => {
+    // The left column takes up the slack; where a row has none, its first does.
+    const slack = Math.max(0, group.cells.findIndex((cell) => regionsOf(cell).includes('left')))
+    return (
+      <div
+        key={`row-${name}`}
+        className="workspace-row"
+        style={{ flex: `${(heights?.[`row:${name}`] ?? COLUMNS_FLEX) * 100} 1 0` }}
+        ref={(el) => {
+          if (el) rowRefs.current.set(name, el)
+          else rowRefs.current.delete(name)
+        }}
+      >
+        {group.cells.map((cell, i) => {
+          const edge = regionsOf(cell)[0] as ResizeEdge
+          const size = i === slack ? { flex: '1 1 0' } : { width: widthOf(cell), flex: '0 0 auto' }
+          return (
+            <Fragment key={regionsOf(cell).join('+')}>
+              {i > 0 && (
+                <div
+                  className={`splitter ${sizing?.edge === edge ? 'dragging' : ''}`}
+                  onPointerDown={startResize(edge)}
+                  title="Drag to resize"
+                />
+              )}
+              {isGroup(cell) ? (
+                <div className="merged-columns" style={size}>
+                  {renderGroup(cell, 'pair')}
+                </div>
+              ) : (
+                <div
+                  className={
+                    cell.region === 'left'
+                      ? 'workspace-left'
+                      : cell.region === 'center'
+                        ? 'center-column'
+                        : 'chat-column'
+                  }
+                  style={size}
+                  ref={(el) => (regionRefs.current[cell.region] = el)}
+                >
+                  {withDropLine(cell.panels, cell.region)}
+                </div>
+              )}
+            </Fragment>
+          )
+        })}
+      </div>
+    )
+  }
+
+  /** Renders a group: its stretched panels, with its columns between them. */
+  const renderGroup = (group: ArrangedGroup, name: string): (JSX.Element | null)[] => {
+    const bands = [...group.above, ...group.below].map((p) => p.id)
+    const row = `row:${name}`
+    const out: (JSX.Element | null)[] = []
+    group.above.forEach((panel, i) => {
+      out.push(renderPanel(panel))
+      out.push(heightHandle(panel.id, group.above[i + 1]?.id ?? row, bands))
+    })
+    out.push(renderRow(group, name))
+    group.below.forEach((panel, i) => {
+      out.push(heightHandle(group.below[i - 1]?.id ?? row, panel.id, bands))
+      out.push(renderPanel(panel))
+    })
     return out
   }
 
@@ -1119,10 +1296,16 @@ export default function App() {
       )
     }
 
+    const widest = maxSpan(panel.region)
+    const span = Math.min(widest, Math.max(1, panel.span ?? 1))
+    const nextSpan = span >= widest ? 1 : span + 1
+
     return (
       <PanelFrame
         key={panel.id}
-        panel={panel}
+        // The height being dragged wins while a drag is in flight.
+        panel={heights && panel.id in heights ? { ...panel, flex: heights[panel.id] } : panel}
+        still={!!heights || !!sizing}
         title={PANEL_TITLES[panel.id]}
         editing={editing}
         dragging={drag?.id === panel.id}
@@ -1133,6 +1316,14 @@ export default function App() {
         onToggleCollapse={() => patchPanel(panel.id, { collapsed: !panel.collapsed })}
         onDragStart={(e) => startPanelDrag(panel.id, e)}
         onHide={() => patchPanel(panel.id, { visible: false })}
+        onSpan={widest > 1 ? () => patchPanel(panel.id, { span: nextSpan }) : undefined}
+        spanTitle={
+          nextSpan === 1
+            ? 'Back to one column'
+            : nextSpan === PANEL_REGIONS.length
+              ? 'Stretch across every column'
+              : 'Stretch across the next column'
+        }
         actions={actions}
       >
         {body}
@@ -1440,50 +1631,12 @@ export default function App() {
           {/* views */}
           {view === 'broadcast' && (
             <div className="workspace" ref={workspaceRef}>
-              <div className="workspace-left" ref={(el) => (regionRefs.current.left = el)}>
-                {withDropLine(leftPanels, 'left')}
-              </div>
+              {/* A column earns its space only once something is in it, so a
+                  two-column layout has no third. Panels stretched across
+                  columns lie above and below the columns they cover. */}
+              {!nothingShown && renderGroup(arranged, 'all')}
 
-              {/* The middle column earns its space only once something is in
-                  it, so a two-column layout looks exactly as it did before. It
-                  stays mounted mid-drag so it can be dropped into. */}
-              {(centerPanels.length > 0 || drag) && (
-                <>
-                  <div
-                    className={`splitter ${sizing?.edge === 'center' ? 'dragging' : ''}`}
-                    onPointerDown={startResize('center')}
-                    title="Drag to resize"
-                  />
-                  <div
-                    className="center-column"
-                    style={{ width: centerWidth }}
-                    ref={(el) => (regionRefs.current.center = el)}
-                  >
-                    {withDropLine(centerPanels, 'center')}
-                  </div>
-                </>
-              )}
-
-              {/* The right column stays mounted mid-drag so it can be dropped
-                  into even when the last panel has just been dragged out. */}
-              {(rightPanels.length > 0 || drag) && (
-                <>
-                  <div
-                    className={`splitter ${sizing?.edge === 'right' ? 'dragging' : ''}`}
-                    onPointerDown={startResize('right')}
-                    title="Drag to resize"
-                  />
-                  <div
-                    className="chat-column"
-                    style={{ width: chatWidth }}
-                    ref={(el) => (regionRefs.current.right = el)}
-                  >
-                    {withDropLine(rightPanels, 'right')}
-                  </div>
-                </>
-              )}
-
-              {leftPanels.length === 0 && centerPanels.length === 0 && rightPanels.length === 0 && (
+              {nothingShown && (
                 <div className="empty-state" style={{ flex: 1 }}>
                   <AlertIcon size={26} />
                   <div>Every panel is hidden.</div>

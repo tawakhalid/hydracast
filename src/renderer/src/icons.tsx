@@ -139,6 +139,14 @@ export const GripIcon = ({ size = 20 }: IconProps) => (
   </svg>
 )
 
+export const WidenIcon = ({ size = 20 }: IconProps) => (
+  <svg {...base(size)}>
+    <path d="M3 12h18" />
+    <path d="m7 8-4 4 4 4" />
+    <path d="m17 8 4 4-4 4" />
+  </svg>
+)
+
 export const PenIcon = ({ size = 20 }: IconProps) => (
   <svg {...base(size)}>
     <path d="M12 20h9" />

@@ -68,6 +68,7 @@ import { readPack, withoutData } from '@shared/pack'
 import { DEFAULT_SITE_URL, LICENCE_PUBLIC_KEY } from '@shared/site'
 import { checkForUpdate, initUpdater, installUpdate, stopUpdater, updateState } from './updater'
 import { listGpus } from './gpus'
+import { ingestServers } from './servers'
 import { ensureStudio } from '@shared/studio'
 import os from 'os'
 import { discardPack, installPackFiles, openPack, writePack } from './packs'
@@ -1417,6 +1418,7 @@ function registerIpc(): void {
 
   ipcMain.handle('system:encoders', () => detectEncoders(getConfig().settings))
   ipcMain.handle('system:gpus', () => listGpus())
+  ipcMain.handle('platform:servers', (_e, kind: PlatformKind) => ingestServers(kind))
   ipcMain.handle('system:ffmpeg-path', () => resolveFfmpeg(getConfig().settings))
   ipcMain.handle('system:pick-ffmpeg', async () => {
     const result = await dialog.showOpenDialog({

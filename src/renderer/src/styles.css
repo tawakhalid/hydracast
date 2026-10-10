@@ -372,8 +372,26 @@ select {
 
 .workspace {
   display: flex;
+  flex-direction: column;
   gap: 16px;
   flex: 1;
+  min-height: 0;
+}
+
+/* Columns side by side. Panels stretched across them lie above and below. */
+.workspace-row {
+  display: flex;
+  gap: 16px;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* Two columns grouped under the panels stretched across them both. */
+.merged-columns {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
   min-height: 0;
 }
 
@@ -408,6 +426,24 @@ select {
 .splitter:hover,
 .splitter.dragging {
   background: linear-gradient(180deg, var(--accent), var(--accent-2));
+}
+
+/* Drag handle between two panels stacked on one another. It sits in the gap
+   between them without adding to it. */
+.hsplit {
+  flex: 0 0 5px;
+  margin: -10.5px 0;
+  border-radius: 3px;
+  cursor: row-resize;
+  background: transparent;
+  transition: background 0.15s ease;
+  position: relative;
+  z-index: 1;
+}
+
+.hsplit:hover,
+.hsplit.dragging {
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
 }
 
 /* ============================================================

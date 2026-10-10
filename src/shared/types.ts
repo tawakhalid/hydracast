@@ -111,6 +111,12 @@ export interface PanelState {
   visible: boolean
   /** Rolled up to just its title bar. */
   collapsed: boolean
+  /**
+   * How many columns the panel stretches across, counting its own and going
+   * right. Absent means one. More than one lifts it out of its column into a
+   * band laid across the columns it covers - see `arrangePanels`.
+   */
+  span?: number
 }
 
 /** The part of the UI a layout captures. */
@@ -165,6 +171,18 @@ export type PreviewQuality = 'full' | 'low' | 'off'
 export type GpuVendor = 'nvidia' | 'amd' | 'intel' | 'other'
 
 /** A graphics card in this PC. */
+/** One of the servers a platform can be sent to. */
+export interface IngestServerInfo {
+  name: string
+  /** The ingest URL to publish to, without a stream key. */
+  url: string
+  /** Time to reach it from this PC, in ms, or -1 when it did not answer. */
+  latencyMs: number
+}
+
+/** The platforms that have more than one server to choose from. */
+export const SERVER_CHOICE_KINDS: PlatformKind[] = ['twitch', 'youtube']
+
 export interface GpuInfo {
   name: string
   vendor: GpuVendor
@@ -820,6 +838,106 @@ export function panelsIn(values: LayoutValues, region: PanelRegion): PanelState[
   return values.panels
     .filter((p) => p.region === region && p.visible)
     .sort((a, b) => a.order - b.order)
+}
+
+/** The most columns a panel in `region` can stretch across: its own and those to its right. */
+export function maxSpan(region: PanelRegion): number {
+  return PANEL_REGIONS.length - PANEL_REGIONS.indexOf(region)
+}
+
+/** One column of the workspace and the panels stacked in it. */
+export interface ArrangedColumn {
+  region: PanelRegion
+  panels: PanelState[]
+}
+
+/**
+ * Columns that share stretched panels: the panels laid across the top, the
+ * columns side by side beneath them, and the panels laid across the bottom.
+ */
+export interface ArrangedGroup {
+  regions: PanelRegion[]
+  above: PanelState[]
+  below: PanelState[]
+  cells: (ArrangedColumn | ArrangedGroup)[]
+}
+
+/**
+ * How much of a group's height its row of columns takes, on the scale the
+ * panels' own `flex` is on. Fixed, so that a stretched panel's `flex` alone
+ * says how tall it is against the columns beneath it.
+ */
+export const COLUMNS_FLEX = 2
+
+/**
+ * Works out where every visible panel goes once stretched panels are counted.
+ *
+ * A panel stretched across every column on screen is laid across the whole
+ * workspace. One stretched across two of three is laid across those two, which
+ * become a group beside the third. Either sits above the columns it covers
+ * when nothing unstretched comes before it in its own column, and below them
+ * otherwise - so a panel is moved between top and bottom the way it is moved
+ * anywhere else, by reordering it.
+ *
+ * Columns with nothing in them do not count, so "the next column" is always
+ * one that can be seen. `keepEmpty` counts them all the same, for the moment a
+ * panel is being dragged and an empty column has to be there to drop it into.
+ */
+export function arrangePanels(values: LayoutValues, keepEmpty = false): ArrangedGroup {
+  const shown = PANEL_REGIONS.filter((r) => keepEmpty || panelsIn(values, r).length > 0)
+  const spanOf = (p: PanelState): number => {
+    const at = shown.indexOf(p.region)
+    const asked = Math.max(1, Math.round(p.span ?? 1))
+    return at < 0 ? 1 : Math.min(asked, shown.length - at)
+  }
+  const stretched = (region: PanelRegion | undefined, span: number): boolean =>
+    !!region && panelsIn(values, region).some((p) => spanOf(p) === span)
+
+  // Two columns can only be grouped out of three. When panels in both the first
+  // and the second ask for it the first wins: the groups would overlap.
+  const pairAt =
+    shown.length === 3 ? (stretched(shown[0], 2) ? 0 : stretched(shown[1], 2) ? 1 : -1) : -1
+  const pair = pairAt >= 0 ? [shown[pairAt], shown[pairAt + 1]] : []
+
+  const whole: ArrangedGroup = { regions: shown, above: [], below: [], cells: [] }
+  const group: ArrangedGroup = { regions: pair, above: [], below: [], cells: [] }
+  const columns = new Map<PanelRegion, PanelState[]>()
+
+  for (const region of PANEL_REGIONS) {
+    const stacked: PanelState[] = []
+    for (const panel of panelsIn(values, region)) {
+      const span = spanOf(panel)
+      const across =
+        span > 1 && span === shown.length && region === shown[0]
+          ? whole
+          : span === 2 && region === pair[0]
+            ? group
+            : null
+      if (!across) stacked.push(panel)
+      else if (stacked.length) across.below.push(panel)
+      else across.above.push(panel)
+    }
+    columns.set(region, stacked)
+  }
+
+  // A column whose panels have all been stretched out of it would only be a
+  // gap. The left one stays when it has no panels at all, as it always has:
+  // it is the column that takes up the slack.
+  const kept = (region: PanelRegion): boolean =>
+    keepEmpty ||
+    columns.get(region)!.length > 0 ||
+    (region === 'left' && panelsIn(values, 'left').length === 0)
+
+  for (const region of PANEL_REGIONS) {
+    const column: ArrangedColumn = { region, panels: columns.get(region)! }
+    if (pair.includes(region)) {
+      if (kept(region)) group.cells.push(column)
+      if (region === pair[0]) whole.cells.push(group)
+    } else if (kept(region)) {
+      whole.cells.push(column)
+    }
+  }
+  return whole
 }
 
 /**

@@ -21,7 +21,7 @@ import type { Pack } from '@shared/pack'
 import type { AccountState, LibraryPack, StudioVersion } from '@shared/site'
 import type { UpdateState } from '@shared/update'
 import type { GameTarget } from '@shared/gamematch'
-import type { GpuInfo } from '@shared/types'
+import type { GpuInfo, IngestServerInfo } from '@shared/types'
 import type {
   AudioDevice,
   BrowserFrame,
@@ -248,6 +248,9 @@ const api = {
   },
   /** The PC's graphics cards, and which one the studio is being drawn on. */
   getGpus: (): Promise<GpuInfo[]> => ipcRenderer.invoke('system:gpus'),
+  /** A platform's servers, each with the time it takes to reach, nearest first. */
+  ingestServers: (kind: PlatformKind): Promise<IngestServerInfo[]> =>
+    ipcRenderer.invoke('platform:servers', kind),
   /** What is known about a newer version of the app. */
   getUpdate: (): Promise<UpdateState> => ipcRenderer.invoke('update:get'),
   checkUpdate: (): Promise<UpdateState> => ipcRenderer.invoke('update:check'),

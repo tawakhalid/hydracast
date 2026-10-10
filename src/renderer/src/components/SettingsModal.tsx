@@ -15,6 +15,7 @@ import type {
 } from '@shared/types'
 import {
   PLATFORM_PRESETS,
+  SERVER_CHOICE_KINDS,
   supportsAuth,
   supportsChat,
   supportsStreamInfo,
@@ -24,6 +25,7 @@ import type { StudioConfig } from '@shared/studio'
 import { CANVAS_PRESETS, rescaleStudio } from '@shared/studio'
 import { DONATE_URL } from '@shared/site'
 import OutputSettings from './OutputSettings'
+import ServerPicker from './ServerPicker'
 import StreamInfoCard from './StreamInfoCard'
 import StreamInfoModal from './StreamInfoModal'
 import Check from './Check'
@@ -382,6 +384,14 @@ export default function SettingsModal({
                           <div className="section-label">
                             {supportsAuth(p.kind) ? 'Manual destination' : 'Destination'}
                           </div>
+
+                          {SERVER_CHOICE_KINDS.includes(p.kind) && (
+                            <ServerPicker
+                              kind={p.kind}
+                              url={p.url}
+                              onPick={(url) => patchPlatform(p.id, { url })}
+                            />
+                          )}
 
                           <div className="field">
                             <label>RTMP ingest URL</label>

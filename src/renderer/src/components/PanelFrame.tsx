@@ -1,7 +1,7 @@
 import type { PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import type { PanelState } from '@shared/types'
-import { ChevronIcon, CloseIcon, GripIcon } from '../icons'
+import { ChevronIcon, CloseIcon, GripIcon, WidenIcon } from '../icons'
 
 interface Props {
   panel: PanelState
@@ -13,6 +13,12 @@ interface Props {
   onToggleCollapse: () => void
   onDragStart: (e: ReactPointerEvent) => void
   onHide: () => void
+  /** Stretches the panel across one more column, or back to one. Absent where there is no column to stretch into. */
+  onSpan?: () => void
+  /** What the next press of the stretch button does. */
+  spanTitle?: string
+  /** Sizes are being dragged: follow them exactly rather than easing after them. */
+  still?: boolean
   /** Panel-specific buttons, shown on the right of the title bar. */
   actions?: ReactNode
   /** Keeps the frame measurable for drag hit-testing. */
@@ -36,20 +42,25 @@ export default function PanelFrame({
   onToggleCollapse,
   onDragStart,
   onHide,
+  onSpan,
+  spanTitle,
+  still,
   actions,
   frameRef,
   children
 }: Props) {
   return (
     <motion.div
-      layout
+      layout={!still}
       ref={frameRef}
       className={`panel panel-frame panel-${panel.id} ${panel.collapsed ? 'collapsed' : ''} ${
         editing ? 'editing' : ''
       } ${dragging ? 'dragging' : ''}`}
       // A collapsed panel shrinks to its title bar; an expanded one takes its
-      // share of the column.
-      style={{ flex: panel.collapsed ? '0 0 auto' : `${panel.flex} 1 0` }}
+      // share of the column. The share is scaled up because shares that add up
+      // to less than one leave the rest of the column empty: a panel alone in
+      // its column at 0.8 stopped four fifths of the way down.
+      style={{ flex: panel.collapsed ? '0 0 auto' : `${panel.flex * 100} 1 0` }}
       transition={{ type: 'spring', stiffness: 320, damping: 32 }}
     >
       <div
@@ -88,6 +99,15 @@ export default function PanelFrame({
         {editing ? (
           <div className="panel-edit-controls" onPointerDown={(e) => e.stopPropagation()}>
             {actions}
+            {onSpan && (
+              <button
+                className={`btn icon sm ghost ${(panel.span ?? 1) > 1 ? 'active' : ''}`}
+                onClick={onSpan}
+                title={spanTitle}
+              >
+                <WidenIcon size={13} />
+              </button>
+            )}
             <button className="btn icon sm ghost" onClick={onHide} title={`Hide ${title}`}>
               <CloseIcon size={13} />
             </button>

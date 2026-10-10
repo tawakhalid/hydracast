@@ -8,6 +8,8 @@
  */
 import {
   activeLayout,
+  arrangePanels,
+  maxSpan,
   DEFAULT_LAYOUT_ID,
   DEFAULT_PANELS,
   DEFAULT_SETTINGS,
@@ -23,7 +25,7 @@ import {
   uniqueLayoutName,
   withPanel
 } from '../src/shared/types'
-import type { AppSettings, LayoutPreset, LayoutValues } from '../src/shared/types'
+import type { AppSettings, ArrangedColumn, ArrangedGroup, LayoutPreset, LayoutValues } from '../src/shared/types'
 
 let failures = 0
 const check = (label: string, pass: boolean, extra = '') => {
@@ -287,6 +289,96 @@ check(
   'copying layout values carries the middle width',
   layoutValuesOf({ ...base(), centerWidth: 333 }).centerWidth === 333
 )
+
+// ---- panels stretched across columns ----
+/** An arrangement written out: bands in [], columns side by side in (). */
+const drawn = (g: ArrangedGroup): string => {
+  const ids = (list: { id: string }[]): string => list.map((p) => p.id).join(',')
+  const cell = (c: ArrangedColumn | ArrangedGroup): string =>
+    'cells' in c ? `{${drawn(c)}}` : `${c.region}:${ids(c.panels)}`
+  return `[${ids(g.above)}](${g.cells.map(cell).join(' | ')})[${ids(g.below)}]`
+}
+const three = (): LayoutValues => withPanel(base(), 'destinations', { region: 'center', order: 0 })
+
+check(
+  'with nothing stretched the columns are as they were',
+  drawn(arrangePanels(base())) === '[](left:preview,scenes,destinations | right:chat,activity)[]',
+  drawn(arrangePanels(base()))
+)
+check(
+  'an empty middle column is not shown',
+  !arrangePanels(base()).regions.includes('center')
+)
+check(
+  'a panel stretched across two of three columns groups them beside the third',
+  drawn(arrangePanels(withPanel(three(), 'preview', { span: 2 }))) ===
+    '[]({[preview](left:scenes | center:destinations)[]} | right:chat,activity)[]',
+  drawn(arrangePanels(withPanel(three(), 'preview', { span: 2 })))
+)
+check(
+  'stretched across every column it lies across the whole workspace',
+  drawn(arrangePanels(withPanel(three(), 'preview', { span: 3 }))) ===
+    '[preview](left:scenes | center:destinations | right:chat,activity)[]',
+  drawn(arrangePanels(withPanel(three(), 'preview', { span: 3 })))
+)
+check(
+  'the next column is the next one with something in it',
+  drawn(arrangePanels(withPanel(base(), 'preview', { span: 2 }))) ===
+    '[preview](left:scenes,destinations | right:chat,activity)[]',
+  drawn(arrangePanels(withPanel(base(), 'preview', { span: 2 })))
+)
+check(
+  'a stretched panel that follows an unstretched one goes underneath',
+  drawn(arrangePanels(withPanel(base(), 'destinations', { span: 2 }))) ===
+    '[](left:preview,scenes | right:chat,activity)[destinations]',
+  drawn(arrangePanels(withPanel(base(), 'destinations', { span: 2 })))
+)
+check(
+  'the middle column can stretch into the right one',
+  drawn(arrangePanels(withPanel(three(), 'destinations', { span: 2 }))) ===
+    '[](left:preview,scenes | {[destinations](right:chat,activity)[]})[]',
+  drawn(arrangePanels(withPanel(three(), 'destinations', { span: 2 })))
+)
+{
+  const both = withPanel(withPanel(three(), 'preview', { span: 2 }), 'destinations', { span: 2 })
+  check(
+    'two overlapping stretches: the left one wins and the other stays in its column',
+    drawn(arrangePanels(both)) === '[]({[preview](left:scenes | center:destinations)[]} | right:chat,activity)[]',
+    drawn(arrangePanels(both))
+  )
+}
+check(
+  'the last column has nowhere to stretch to',
+  maxSpan('right') === 1 &&
+    drawn(arrangePanels(withPanel(base(), 'chat', { span: 3 }))) === drawn(arrangePanels(base()))
+)
+check(
+  'a column emptied by stretching is not left as a gap',
+  drawn(
+    arrangePanels(
+      withPanel(withPanel(withPanel(three(), 'scenes', { visible: false }), 'preview', { span: 2 }), 'chat', { visible: true })
+    )
+  ) === '[]({[preview](center:destinations)[]} | right:chat,activity)[]',
+  drawn(arrangePanels(withPanel(withPanel(three(), 'scenes', { visible: false }), 'preview', { span: 2 })))
+)
+check(
+  'a hidden panel is not arranged anywhere',
+  !drawn(arrangePanels(withPanel(withPanel(three(), 'preview', { span: 3 }), 'preview', { visible: false }))).includes('preview')
+)
+check(
+  'while dragging, every column is there to drop into',
+  arrangePanels(base(), true).cells.length === 3
+)
+check(
+  'a stretch survives a layout being loaded',
+  ensureLayouts({
+    ...DEFAULT_SETTINGS,
+    layouts: [{ ...builtIn }, { ...mine, panels: withPanel(base(), 'preview', { span: 2 }).panels }]
+  })
+    .layouts.find((l) => l.id === 'layout-mine')!
+    .panels.find((p) => p.id === 'preview')!.span === 2
+)
+check('the built-in layout stretches nothing', DEFAULT_PANELS.every((p) => p.span === undefined))
 
 console.log(failures ? `\n${failures} FAILED` : '\nALL CHECKS PASSED')
 process.exit(failures ? 1 : 0)
