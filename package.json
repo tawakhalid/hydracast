@@ -1,6 +1,6 @@
 {
   "name": "hydracast",
-  "version": "2.0.7",
+  "version": "2.0.8",
   "description": "Hydracast - free multi-platform live broadcast studio and relay",
   "main": "./out/main/index.js",
   "author": {

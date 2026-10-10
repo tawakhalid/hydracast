@@ -83,15 +83,15 @@ export default function PanelFrame({
 
         <div className="spacer" />
 
+        {/* A panel's own controls stay while the layout is edited: taking them
+            away made a setting look lost to anyone who had left edit mode on. */}
         {editing ? (
-          <button
-            className="btn icon sm ghost"
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={onHide}
-            title={`Hide ${title}`}
-          >
-            <CloseIcon size={13} />
-          </button>
+          <div className="panel-edit-controls" onPointerDown={(e) => e.stopPropagation()}>
+            {actions}
+            <button className="btn icon sm ghost" onClick={onHide} title={`Hide ${title}`}>
+              <CloseIcon size={13} />
+            </button>
+          </div>
         ) : (
           actions
         )}
