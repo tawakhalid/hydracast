@@ -24,6 +24,8 @@ import {
   matchCapture,
   moveSource,
   newAudioChannel,
+  sameProgram,
+  gameWindowId,
   paintedSources,
   patchSource,
   patchSourceEverywhere,
@@ -976,6 +978,32 @@ check('an asset name is reduced to a file name', hostile.assets.a1.name === 'evi
   check('values can be written with a dollar sign too', formatAlert('$name cheered $amount on $destination', cheer).text === 'Ada cheered 500 bits on Main channel')
   check('a dollar amount that is not a value is left alone', formatAlert('$name tipped $5 and $cash', cheer).text === 'Ada tipped $5 and $cash')
   check('the name is still found for its colour when written that way', formatAlert('$name', cheer).lines[0][0].token === 'name')
+}
+
+// Application and game channels.
+{
+  const read = ensureStudio(
+    {
+      audio: {
+        channels: [
+          { id: 'a', kind: 'app', name: 'Discord', deviceId: 'Discord.exe', deviceName: 'Discord', volume: 0.7 },
+          { id: 'g', kind: 'game', name: 'Game audio', deviceId: 'leftover' },
+          { id: 'bad', kind: 'app', name: 'Bad', deviceId: '-Command evil' },
+          { id: 'none', kind: 'app', name: 'None', deviceId: '' },
+          { id: 'odd', kind: 'speaker' as never, name: 'Odd' }
+        ]
+      }
+    } as never,
+    true
+  ).audio.channels
+  const app = read.find((c) => c.id === 'a')
+  check('an application channel is kept with its program', !!app && app.kind === 'app' && app.deviceId === 'Discord.exe' && app.volume === 0.7)
+  check('a game channel is kept, and needs no device', read.find((c) => c.id === 'g')?.kind === 'game' && read.find((c) => c.id === 'g')?.deviceId === '')
+  check('an application channel not naming a program file is dropped', !read.some((c) => c.id === 'bad' || c.id === 'none'))
+  check('a channel of a kind not known is an output, as before', read.find((c) => c.id === 'odd')?.kind === 'output')
+  check('a new game channel is called Game audio', newAudioChannel('x', 'game', { id: '', name: '' }).name === 'Game audio')
+  check('programs are matched without regard to case', sameProgram('Discord.exe', 'discord.EXE') && !sameProgram('a.exe', 'b.exe'))
+  check('Game capture\'s window is named as the audio helper wants it', gameWindowId('window:132456:0') === 'window:132456' && gameWindowId('screen:0:0') === null && gameWindowId(null) === null)
 }
 
 console.log(failures ? `\n${failures} FAILED` : '\nALL CHECKS PASSED')

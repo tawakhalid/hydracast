@@ -13,6 +13,7 @@ import type {
 } from '@shared/studio'
 import {
   activeScene,
+  gameWindowId,
   ALERT_KINDS,
   alertFor,
   alertTiming,
@@ -236,6 +237,12 @@ const SLIDES: Record<string, [number, number]> = {
 
 /** How often a capture that has gone missing is looked for again. */
 const RETRY_MS = 3000
+/**
+ * How often a program that is not running is looked for again. Each look
+ * starts the audio helper afresh, which is not worth doing every few seconds
+ * for an app that may not be opened all evening.
+ */
+const APP_RETRY_MS = 6000
 const GAME_POLL_MS = 1500
 /** Text is measured at this size and scaled to its box when painted. */
 const EM = 100
@@ -343,6 +350,8 @@ export class Compositor {
   private worklets: Promise<boolean> | null = null
   private channels = new Map<string, Channel>()
   private outputEvents: (() => void)[] = []
+  /** The game window the game audio channels were last opened on. */
+  private gameAudioTarget: string | null = null
   private meterBuffer = new Float32Array(512)
 
   private recorder: MediaRecorder | null = null
@@ -384,6 +393,7 @@ export class Compositor {
 
   private notify(): void {
     this.version += 1
+    this.followGameAudio()
     for (const listener of this.listeners) listener()
   }
 
@@ -881,6 +891,8 @@ export class Compositor {
       return
     }
     const stream = await this.openDesktop(match.id)
+    // Game capture of one chosen window: the game audio channel hears it.
+    if (source.kind === 'game') resource.target = match.id
     await this.attach(resource, stream, () => {
       this.fail(resource, source, 'missing', 'This source closed - waiting for it to return')
       this.notify()
@@ -2176,16 +2188,50 @@ export class Compositor {
     return Math.min(1, peak)
   }
 
+  /**
+   * The window Game capture is showing on air, as Chromium names it
+   * (`window:<handle>:0`), or null while it shows no game. A game only being
+   * arranged in studio mode is not heard: its picture is not on air either.
+   */
+  private gameTarget(): string | null {
+    for (const resource of this.resources.values()) {
+      if (resource.kind !== 'game' || resource.released || resource.onAir === false) continue
+      if (resource.stream && resource.target) return resource.target
+    }
+    return null
+  }
+
+  /** Moves the game audio channels on to the game Game capture now shows. */
+  private followGameAudio(): void {
+    const target = this.gameTarget()
+    if (target === this.gameAudioTarget) return
+    this.gameAudioTarget = target
+    const channels = this.config?.audio.channels
+    if (channels?.some((c) => c.kind === 'game')) this.syncChannels(channels)
+  }
+
+  /** What a channel has open; a change to it means opening the channel again. */
+  private channelKey(config: AudioChannel): string {
+    switch (config.kind) {
+      case 'input':
+        return `input:${config.deviceId}:${config.noiseSuppression}`
+      case 'app':
+        return `app:${config.deviceId.toLowerCase()}`
+      case 'game':
+        return `game:${this.gameTarget() ?? ''}`
+      default:
+        return `output:${config.deviceId}`
+    }
+  }
+
   private syncChannels(wanted: AudioChannel[]): void {
+    this.gameAudioTarget = this.gameTarget()
     for (const id of [...this.channels.keys()]) {
       if (!wanted.some((c) => c.id === id)) this.releaseChannel(id)
     }
     for (const config of wanted) {
       // Only what needs the device reopened; the rest is applied to it live.
-      const key =
-        config.kind === 'input'
-          ? `input:${config.deviceId}:${config.noiseSuppression}`
-          : `output:${config.deviceId}`
+      const key = this.channelKey(config)
       const existing = this.channels.get(config.id)
       if (existing && existing.key === key) {
         existing.strip?.apply(config, true)
@@ -2235,6 +2281,21 @@ export class Compositor {
           }
         })
         node = audio.createMediaStreamSource(stream)
+      } else if (config.kind === 'app' || config.kind === 'game') {
+        const target = config.kind === 'app' ? `app:${config.deviceId}` : gameWindowId(this.gameTarget())
+        if (!target) {
+          // Nothing to retry: the channel opens again when Game capture finds a game.
+          channel.key = this.channelKey(config)
+          channel.status = 'missing'
+          channel.detail = 'No game is being captured - add Game capture to the scene on air'
+          this.notify()
+          return
+        }
+        node = await this.openProgram(channel, target, worklets)
+        if (!current()) {
+          this.dropChannel(channel)
+          return
+        }
       } else {
         node = await this.openOutput(channel, config, worklets)
         if (!current()) {
@@ -2325,6 +2386,24 @@ export class Compositor {
     throw new Error(failure || 'Could not capture this output device')
   }
 
+  /**
+   * Captures one program's sound: `app:<program>.exe`, or `window:<handle>`
+   * for the program that owns a window. Played like an output device.
+   */
+  private async openProgram(channel: Channel, target: string, worklets: boolean): Promise<AudioNode> {
+    if (!worklets) throw new Error('Audio processing is unavailable')
+    const { audio } = this.ensureAudio()
+    const opened = await window.hydracast.openOutputCapture(target)
+    if (opened.error) throw new Error(opened.error)
+    channel.capturing = target
+    this.listenForOutput()
+    return new AudioWorkletNode(audio, 'hydra-pcm', {
+      numberOfInputs: 0,
+      outputChannelCount: [2],
+      processorOptions: { rate: opened.rate }
+    })
+  }
+
   /** Routes captured output samples to the channels playing that device. */
   private listenForOutput(): void {
     if (this.outputEvents.length) return
@@ -2358,7 +2437,7 @@ export class Compositor {
       channel.retry = null
       const config = this.channelConfig(id)
       if (config && this.channels.get(id) === channel) void this.openChannel(id, channel, config)
-    }, RETRY_MS)
+    }, this.channelConfig(id)?.kind === 'app' ? APP_RETRY_MS : RETRY_MS)
     this.notify()
   }
 

@@ -3166,6 +3166,13 @@ select.input.sm.panel-select {
 .mixer-device.on {
   color: var(--text);
 }
+.mixer-device-note {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text-dim);
+}
 
 .mixer-strip + .mixer-strip,
 .mixer-picker + .mixer-strip {

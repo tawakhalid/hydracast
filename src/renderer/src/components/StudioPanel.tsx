@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { DragEvent as ReactDragEvent, ReactNode } from 'react'
 import type {
+  AudioApp,
   AudioChannel,
   AudioDevice,
   AudioFx,
@@ -42,6 +43,7 @@ import {
   renameScene,
   reorderSource,
   resetDraft,
+  sameProgram,
   switchCollection
 } from '@shared/studio'
 import { compositor } from '../studio/compositor'
@@ -79,12 +81,39 @@ import {
   PenIcon,
   PlusIcon,
   SlidersIcon,
+  RefreshIcon,
   SpeakerIcon,
   TextIcon,
   TrashIcon,
   UnlockIcon,
   WindowIcon
 } from '../icons'
+
+/**
+ * Every microphone and line in Chromium will name. Until the app has been
+ * allowed to open a microphone, Chromium lists inputs without ids or names,
+ * and a nameless input cannot be told apart or put on the mixer - so one is
+ * opened for a moment, and the list read again.
+ */
+async function listInputs(): Promise<AudioDevice[]> {
+  const read = async (): Promise<MediaDeviceInfo[]> =>
+    (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audioinput')
+  let all = await read()
+  if (all.some((d) => !d.deviceId || !d.label)) {
+    try {
+      const probe = await navigator.mediaDevices.getUserMedia({ audio: true, video: false })
+      probe.getTracks().forEach((t) => t.stop())
+      all = await read()
+    } catch {
+      /* no microphone, or none allowed: list what there is */
+    }
+  }
+  const seen = new Set<string>()
+  return all
+    .filter((d) => d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications')
+    .filter((d) => (seen.has(d.deviceId) ? false : (seen.add(d.deviceId), true)))
+    .map((d, i) => ({ id: d.deviceId, name: d.label || `Microphone ${i + 1}` }))
+}
 
 interface Props {
   studio: StudioConfig
@@ -340,18 +369,21 @@ function MixerStrip({
   )
 }
 
-/** The settings only a device channel has: which device, and what cleans it up. */
+/** The settings only a captured channel has: what it hears, and what cleans it up. */
 function ChannelSettings({
   channel,
   devices,
+  apps,
   onChange
 }: {
   channel: AudioChannel
   devices: AudioDevice[]
+  apps: AudioApp[]
   onChange: (patch: Partial<AudioChannel>) => void
 }) {
   const input = channel.kind === 'input'
   const known = !channel.deviceId || devices.some((d) => d.id === channel.deviceId)
+  const appKnown = apps.some((a) => sameProgram(a.exe, channel.deviceId))
   return (
     <>
       <Setting label="Name">
@@ -361,26 +393,55 @@ function ChannelSettings({
           onChange={(e) => onChange({ name: e.target.value })}
         />
       </Setting>
-      <Setting label="Device">
-        <select
-          className="input sm"
-          value={channel.deviceId}
-          onChange={(e) => {
-            const picked = devices.find((d) => d.id === e.target.value)
-            onChange({ deviceId: picked?.id ?? '', deviceName: picked?.name ?? '' })
-          }}
-        >
-          <option value="">{input ? 'Default microphone' : 'Default output'}</option>
-          {!known && (
-            <option value={channel.deviceId}>{channel.deviceName || 'Saved device'} (not connected)</option>
-          )}
-          {devices.map((d) => (
-            <option key={d.id} value={d.id}>
-              {d.name}
-            </option>
-          ))}
-        </select>
-      </Setting>
+      {channel.kind === 'game' && (
+        <div className="hint">
+          Follows the game that Game capture shows in the scene on air, from game to game. Its
+          sound is also in Desktop audio - mute that or the game is heard twice.
+        </div>
+      )}
+      {channel.kind === 'app' && (
+        <Setting label="Application">
+          <select
+            className="input sm"
+            value={channel.deviceId}
+            onChange={(e) => {
+              const picked = apps.find((a) => a.exe === e.target.value)
+              if (picked) onChange({ deviceId: picked.exe, deviceName: picked.name })
+            }}
+          >
+            {!appKnown && (
+              <option value={channel.deviceId}>{channel.deviceName || channel.deviceId} (not running)</option>
+            )}
+            {apps.map((a) => (
+              <option key={a.exe} value={a.exe}>
+                {a.name}
+              </option>
+            ))}
+          </select>
+        </Setting>
+      )}
+      {(channel.kind === 'input' || channel.kind === 'output') && (
+        <Setting label="Device">
+          <select
+            className="input sm"
+            value={channel.deviceId}
+            onChange={(e) => {
+              const picked = devices.find((d) => d.id === e.target.value)
+              onChange({ deviceId: picked?.id ?? '', deviceName: picked?.name ?? '' })
+            }}
+          >
+            <option value="">{input ? 'Default microphone' : 'Default output'}</option>
+            {!known && (
+              <option value={channel.deviceId}>{channel.deviceName || 'Saved device'} (not connected)</option>
+            )}
+            {devices.map((d) => (
+              <option key={d.id} value={d.id}>
+                {d.name}
+              </option>
+            ))}
+          </select>
+        </Setting>
+      )}
       <Setting label={`Boost - ${channel.boostDb} dB`}>
         <input
           type="range"
@@ -516,22 +577,19 @@ export default function StudioPanel({
   const [menu, setMenu] = useState<MenuState | null>(null)
   const [renamingCollection, setRenamingCollection] = useState(false)
 
+  /** Running programs, null while they are being looked for. */
+  const [apps, setApps] = useState<AudioApp[] | null>(null)
+  const [appsAsked, setAppsAsked] = useState(0)
+
   const channels = studio.audio.channels
   const enabled = studio.enabled
+  const hasAppChannel = channels.some((c) => c.kind === 'app')
 
   useEffect(() => {
     if (!enabled) return
     const load = (): void => {
-      void navigator.mediaDevices
-        .enumerateDevices()
-        .then((all) =>
-          setInputs(
-            all
-              .filter((d) => d.kind === 'audioinput' && d.deviceId && d.deviceId !== 'default')
-              .filter((d) => d.deviceId !== 'communications')
-              .map((d, i) => ({ id: d.deviceId, name: d.label || `Microphone ${i + 1}` }))
-          )
-        )
+      void listInputs()
+        .then(setInputs)
         .catch(() => setInputs([]))
       void window.hydracast
         .listOutputDevices()
@@ -544,6 +602,21 @@ export default function StudioPanel({
     // Device names are withheld until one has been opened, so the lists are
     // read again when the picker opens and when a channel is switched on.
   }, [enabled, picking, channels.length])
+
+  // Programs come and go without an event to say so: they are listed when the
+  // picker opens, when asked to again, and once for an app channel's settings.
+  useEffect(() => {
+    if (!enabled || (!picking && !hasAppChannel)) return
+    let live = true
+    setApps(null)
+    void window.hydracast
+      .listAudioApps()
+      .catch(() => [] as AudioApp[])
+      .then((found) => live && setApps(found))
+    return () => {
+      live = false
+    }
+  }, [enabled, picking, hasAppChannel, appsAsked])
 
   const dirty = useMemo(() => isDraftDirty(studio), [studio.draft, studio.scenes, studio.activeSceneId])
 
@@ -747,8 +820,13 @@ export default function StudioPanel({
   const patchChannel = (id: string, change: Partial<AudioChannel>): void =>
     setChannels(channels.map((c) => (c.id === id ? { ...c, ...change, id: c.id, kind: c.kind } : c)))
 
+  /** Whether a channel hears this device or program. There is one game channel at most. */
+  const hears = (c: AudioChannel, kind: AudioChannel['kind'], id: string): boolean =>
+    c.kind === kind &&
+    (kind === 'game' || (kind === 'app' ? sameProgram(c.deviceId, id) : c.deviceId === id))
+
   const toggleDevice = (kind: AudioChannel['kind'], device: AudioDevice): void => {
-    const active = channels.filter((c) => c.kind === kind && c.deviceId === device.id)
+    const active = channels.filter((c) => hears(c, kind, device.id))
     setChannels(
       active.length
         ? channels.filter((c) => !active.includes(c))
@@ -756,8 +834,13 @@ export default function StudioPanel({
     )
   }
 
-  const deviceRow = (kind: AudioChannel['kind'], device: AudioDevice, label: string): JSX.Element => {
-    const on = channels.some((c) => c.kind === kind && c.deviceId === device.id)
+  const deviceRow = (
+    kind: AudioChannel['kind'],
+    device: AudioDevice,
+    label: string,
+    note?: string
+  ): JSX.Element => {
+    const on = channels.some((c) => hears(c, kind, device.id))
     return (
       <button
         key={`${kind}:${device.id}`}
@@ -767,9 +850,29 @@ export default function StudioPanel({
       >
         <span className={`studio-check ${on ? 'on' : ''}`} />
         <span className="studio-row-name">{label}</span>
+        {note && <span className="mixer-device-note">{note}</span>}
       </button>
     )
   }
+
+  /** Running programs, and any on the mixer that are not running now. */
+  const appRows: AudioApp[] = [
+    ...(apps ?? []),
+    ...channels
+      .filter((c) => c.kind === 'app' && !(apps ?? []).some((a) => sameProgram(a.exe, c.deviceId)))
+      .map((c) => ({ exe: c.deviceId, name: c.deviceName || c.deviceId, state: 0 as const }))
+  ]
+
+  const channelIcon = (kind: AudioChannel['kind']): JSX.Element =>
+    kind === 'input' ? (
+      <MicIcon size={13} />
+    ) : kind === 'app' ? (
+      <WindowIcon size={13} />
+    ) : kind === 'game' ? (
+      <GamepadIcon size={13} />
+    ) : (
+      <SpeakerIcon size={13} />
+    )
 
   const media = compositor.mediaOnAir()
 
@@ -1352,9 +1455,41 @@ export default function StudioPanel({
                 </div>
                 {deviceRow('input', { id: '', name: '' }, 'Default microphone')}
                 {inputs.map((d) => deviceRow('input', d, d.name))}
+                <div className="mixer-picker-title">
+                  <GamepadIcon size={12} />
+                  Game capture - the game's own sound
+                </div>
+                {deviceRow('game', { id: '', name: 'Game audio' }, 'Game audio')}
+                <div className="mixer-picker-title">
+                  <WindowIcon size={12} />
+                  Applications - one program's sound
+                  <button
+                    className="btn icon sm ghost"
+                    style={{ marginLeft: 'auto' }}
+                    title="Look for programs again"
+                    onClick={() => setAppsAsked((n) => n + 1)}
+                  >
+                    <RefreshIcon size={12} />
+                  </button>
+                </div>
+                {apps === null && <div className="hint">Looking for running programs...</div>}
+                {apps !== null && appRows.length === 0 && (
+                  <div className="hint">No programs with a window or sound are running.</div>
+                )}
+                {appRows.map((a) =>
+                  deviceRow(
+                    'app',
+                    { id: a.exe, name: a.name },
+                    a.name,
+                    a.state === 2 ? 'playing' : apps?.some((x) => x.exe === a.exe) ? undefined : 'not running'
+                  )
+                )}
                 <div className="hint">
                   Ticked devices are on the mixer and in the stream. The default output is also one
-                  of the devices listed under it - tick both and it is heard twice.
+                  of the devices listed under it - tick both and it is heard twice. Game and
+                  application audio is in your output device too: to have them on their own
+                  strips, mute Desktop audio or play the rest elsewhere. Capturing one program
+                  needs Windows 10 version 2004 or newer.
                 </div>
               </div>
             )}
@@ -1366,11 +1501,19 @@ export default function StudioPanel({
                   key={channel.id}
                   id={channel.id}
                   label={channel.name}
-                  icon={channel.kind === 'input' ? <MicIcon size={13} /> : <SpeakerIcon size={13} />}
+                  icon={channelIcon(channel.kind)}
                   fx={channel}
                   flag={
                     info.status === 'error' || info.status === 'missing'
-                      ? { text: 'unavailable', detail: info.detail }
+                      ? {
+                          // A game or program that is not running yet is expected, not a fault.
+                          text:
+                            (channel.kind === 'app' || channel.kind === 'game') &&
+                            /not running|has closed|No game/.test(info.detail ?? '')
+                              ? 'waiting'
+                              : 'unavailable',
+                          detail: info.detail
+                        }
                       : undefined
                   }
                   onChange={(change) => patchChannel(channel.id, change)}
@@ -1379,6 +1522,7 @@ export default function StudioPanel({
                   <ChannelSettings
                     channel={channel}
                     devices={channel.kind === 'input' ? inputs : (outputs ?? [])}
+                    apps={apps ?? []}
                     onChange={(change) => patchChannel(channel.id, change)}
                   />
                 </MixerStrip>

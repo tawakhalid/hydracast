@@ -664,17 +664,27 @@ export interface AudioFx {
 }
 
 /**
- * One device on the mixer: an output whose sound is captured, or an input.
- * A device is on the mixer because it was activated there; removing it is
+ * One strip on the mixer that Hydracast captures itself:
+ *
+ * - `output` - everything an output device plays.
+ * - `input` - a microphone or line in.
+ * - `app` - one program's sound, whichever output it plays to.
+ * - `game` - the sound of the game Game capture is showing, following it from
+ *   game to game.
+ *
+ * A channel is on the mixer because it was activated there; removing it is
  * what deactivates it.
  */
 export interface AudioChannel extends AudioFx {
   id: string
-  kind: 'output' | 'input'
+  kind: AudioChannelKind
   name: string
-  /** Empty = the system default. */
+  /**
+   * Output or input: the device, empty = the system default. App: the
+   * program, as `discord.exe`. Game: unused.
+   */
   deviceId: string
-  /** The device's own name, kept to find it again should its id change. */
+  /** The device's or program's own name, kept to find a device again should its id change. */
   deviceName: string
   /** Extra gain ahead of the fader, dB. */
   boostDb: number
@@ -711,6 +721,10 @@ const DEFAULT_CHANNEL: Omit<AudioChannel, 'id' | 'kind' | 'name'> = {
   compressorRatio: 4
 }
 
+export type AudioChannelKind = 'output' | 'input' | 'app' | 'game'
+
+export const AUDIO_CHANNEL_KINDS: AudioChannelKind[] = ['output', 'input', 'app', 'game']
+
 /** A device as the mixer offers it for activation. */
 export interface AudioDevice {
   /** Empty = the system default. */
@@ -718,17 +732,43 @@ export interface AudioDevice {
   name: string
 }
 
+/** A running program as the mixer offers it for activation. */
+export interface AudioApp {
+  /** Its program file, as `Discord.exe`. */
+  exe: string
+  /** Its product name, as `Discord`. */
+  name: string
+  /** 2 playing sound now, 1 has sound open but is quiet, 0 has only a window. */
+  state: 0 | 1 | 2
+}
+
+const DEFAULT_NAMES: Record<AudioChannelKind, string> = {
+  output: 'Desktop audio',
+  input: 'Microphone',
+  app: 'Application audio',
+  game: 'Game audio'
+}
+
+/** Chromium's `window:<handle>:0` as the audio helper names it, `window:<handle>`. */
+export function gameWindowId(target: string | null): string | null {
+  const handle = /^window:(\d+)(?::|$)/.exec(target ?? '')?.[1]
+  return handle ? `window:${handle}` : null
+}
+
+/** The program an app channel captures, compared without regard to case. */
+export const sameProgram = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase()
+
 export function newAudioChannel(
   id: string,
-  kind: AudioChannel['kind'],
+  kind: AudioChannelKind,
   device: AudioDevice
 ): AudioChannel {
   return {
     ...DEFAULT_CHANNEL,
     id,
     kind,
-    name: device.name || (kind === 'output' ? 'Desktop audio' : 'Microphone'),
-    deviceId: device.id,
+    name: device.name || DEFAULT_NAMES[kind],
+    deviceId: kind === 'game' ? '' : device.id,
     deviceName: device.id ? device.name : ''
   }
 }
@@ -1028,12 +1068,17 @@ export function contentRect(source: SceneSource, naturalWidth: number, naturalHe
   return containRect(source, naturalWidth, naturalHeight)
 }
 
-function ensureChannel(raw: Partial<AudioChannel>, index: number): AudioChannel {
-  const kind = raw.kind === 'input' ? 'input' : 'output'
+function ensureChannel(raw: Partial<AudioChannel>, index: number): AudioChannel | null {
+  const kind: AudioChannelKind = AUDIO_CHANNEL_KINDS.includes(raw.kind as AudioChannelKind)
+    ? (raw.kind as AudioChannelKind)
+    : 'output'
   const base = newAudioChannel(raw.id || `channel-${index}`, kind, {
     id: typeof raw.deviceId === 'string' ? raw.deviceId : '',
     name: ''
   })
+  // An app channel is nothing without its program, and is named by nothing
+  // but a program file: it reaches the capture helper's command line.
+  if (kind === 'app' && !/^[^\\/:*?"<>|\r\n\t]+\.exe$/i.test(base.deviceId)) return null
   return {
     ...base,
     ...raw,
@@ -1118,7 +1163,7 @@ function ensureChannels(
   const seen = new Set<string>()
   return channels
     .map(ensureChannel)
-    .filter((c) => (seen.has(c.id) ? false : (seen.add(c.id), true)))
+    .filter((c): c is AudioChannel => !!c && (seen.has(c.id) ? false : (seen.add(c.id), true)))
 }
 
 function ensureScenes(raw: unknown): Scene[] {
