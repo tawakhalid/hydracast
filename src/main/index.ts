@@ -1387,6 +1387,7 @@ function registerIpc(): void {
   ipcMain.on('pack:discard', (_e, ticket: string) => discardPack(ticket))
 
   ipcMain.handle('studio:output-devices', () => outputCapture.list())
+  ipcMain.handle('studio:audio-apps', () => outputCapture.listApps())
   // A failure travels back as a value: an error thrown across IPC arrives
   // wrapped in Electron's own preamble, which is no use in a tooltip.
   ipcMain.handle('studio:output-open', (_e, deviceId: string) =>

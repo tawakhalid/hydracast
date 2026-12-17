@@ -222,5 +222,32 @@ const hostile = convertSlobs({ sources: { items: [null, 5, { id: 1, type: {}, se
 check('a mangled collection is read without falling over', hostile.scenes.length === 1 && hostile.scenes[0].sources.length === 1 && hostile.scenes[0].sources[0].x === 0 && hostile.name === 'Streamlabs')
 check('something that is not a collection gives nothing', convertSlobs('nope', 'x', { nativeWidgets: false }, id).scenes.length === 0)
 
+// Application audio, and a game capture that records its game's sound.
+const programs = convertSlobs(
+  {
+    sources: {
+      items: [
+        source('discord', 'wasapi_process_output_capture', 'Voice chat', { window: 'Discord#3A Friends:Chrome_WidgetWin_1:Discord.exe' }, { volume: 0.4 }),
+        source('nothing', 'wasapi_process_output_capture', 'Unset', { window: '' }),
+        source('again', 'wasapi_process_output_capture', 'Discord again', { window: 'x:y:discord.exe' }),
+        source('fps', 'game_capture', 'Shooter', { capture_mode: 'any_fullscreen', capture_audio: true }, { muted: true }),
+        source('quiet', 'game_capture', 'Silent game', { capture_mode: 'any_fullscreen' })
+      ]
+    },
+    scenes: { items: [{ id: 's', name: 'S', active: true, sceneItems: { items: [item('i-fps', 'fps'), item('i-discord', 'discord')] } }] }
+  },
+  'x',
+  { nativeWidgets: false },
+  id
+)
+const voice = programs.channels.find((c) => c.kind === 'app' && c.name === 'Voice chat')
+check('an application audio capture becomes a strip for that program', !!voice && voice.deviceId === 'Discord.exe' && voice.volume === 0.4)
+check('one with no program chosen is named as skipped', !programs.channels.some((c) => c.name === 'Unset') && programs.report.skipped.some((l) => l.includes('Unset')))
+check('and none is left in the scene', !programs.scenes[0].sources.some((s) => s.name === 'Voice chat'))
+const heard = programs.channels.filter((c) => c.kind === 'game')
+check('a game capture that records its sound becomes one game strip', heard.length === 1 && heard[0].name === 'Shooter audio' && heard[0].muted)
+const merged = applySlobsImport(ensureStudio(undefined, true), programs, { channels: true, transition: false }, id).audio.channels
+check('the same program twice is put on the mixer once', merged.filter((c) => c.kind === 'app').length === 1)
+
 console.log(failures ? `\n${failures} FAILED` : '\nALL CHECKS PASSED')
 process.exit(failures ? 1 : 0)

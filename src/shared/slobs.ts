@@ -132,8 +132,7 @@ const TYPE_NAMES: Record<string, string> = {
   openvr_capture: 'VR capture',
   screen_capture: 'Screen capture',
   mediasoupconnector: 'Collab cam',
-  smart_browser_source: 'Reactive browser source',
-  wasapi_process_output_capture: 'Application audio capture'
+  smart_browser_source: 'Reactive browser source'
 }
 
 /** A scene item's place, as Streamlabs keeps it. */
@@ -289,10 +288,22 @@ function videoFilters(
   return { filters: ensureFilters(out), opacity, crop }
 }
 
-/** A Streamlabs audio source as a strip on the mixer. */
-function audioChannel(source: Json, makeId: () => string): AudioChannel {
-  const kind = str(source.type) === 'wasapi_input_capture' ? 'input' : 'output'
-  const channel = newAudioChannel(makeId(), kind, { id: '', name: '' })
+/** The program an application audio capture or a window capture is set to, as `Discord.exe`. */
+export const windowProgram = (value: unknown): string => {
+  const parts = str(value).split(':')
+  const exe = parts.length >= 3 ? parts[parts.length - 1].replace(/#3A/g, ':') : ''
+  return /^[^\\/:*?"<>|\r\n\t]+\.exe$/i.test(exe) ? exe : ''
+}
+
+/**
+ * A Streamlabs audio source as a strip on the mixer: a device, one program
+ * (`kind` app), or the sound of a game capture (`kind` game).
+ */
+function audioChannel(source: Json, makeId: () => string, as?: 'game'): AudioChannel {
+  const type = str(source.type)
+  const kind = as ?? (type === 'wasapi_input_capture' ? 'input' : type === 'wasapi_process_output_capture' ? 'app' : 'output')
+  const exe = kind === 'app' ? windowProgram(obj(source.settings).window) : ''
+  const channel = newAudioChannel(makeId(), kind, { id: exe, name: exe ? exe.replace(/\.exe$/i, '') : '' })
   const sync = obj(source.syncOffset)
   const monitoring = num(source.monitoringType)
   channel.name = str(source.name).slice(0, 60) || channel.name
@@ -398,7 +409,7 @@ export function convertSlobs(raw: unknown, name: string, options: SlobsOptions, 
     const settings = obj(source.settings)
     const label = `"${str(source.name)}"`
     // Audio lives on the mixer, not in a scene.
-    if (type.startsWith('wasapi_') && type !== 'wasapi_process_output_capture') return null
+    if (type.startsWith('wasapi_')) return null
 
     const crop = obj(item.crop)
     const fx = videoFilters(list(obj(source.filters).items), makeId, label, [])
@@ -657,8 +668,22 @@ export function convertSlobs(raw: unknown, name: string, options: SlobsOptions, 
   }
 
   const channels = [...sources.values()]
-    .filter((s) => str(s.type) === 'wasapi_output_capture' || str(s.type) === 'wasapi_input_capture')
+    .filter((s) => /^wasapi_(output|input|process_output)_capture$/.test(str(s.type)))
+    .filter((s) => {
+      if (str(s.type) !== 'wasapi_process_output_capture' || windowProgram(obj(s.settings).window)) return true
+      skipped.add(`Application audio capture "${str(s.name)}": no program chosen`)
+      return false
+    })
     .map((s) => audioChannel(s, makeId))
+  // A game capture that records its game's sound: one strip follows whichever game is shown.
+  const heardGame = [...sources.values()].find(
+    (s) => str(s.type) === 'game_capture' && bool(obj(s.settings).capture_audio)
+  )
+  if (heardGame) {
+    const game = audioChannel(heardGame, makeId, 'game')
+    game.name = `${str(heardGame.name).slice(0, 54) || 'Game'} audio`
+    channels.push(game)
+  }
   if (channels.some((c) => c.kind === 'input' || c.kind === 'output')) {
     notes.add('Mixer channels use your default speakers and microphone - choose other devices on the mixer')
   }
@@ -757,11 +782,12 @@ export function applySlobsImport(
   let next = addCollectionWith(studio, makeId(), result.name, scenes, result.activeSceneId)
   if (choices.channels) {
     const have = next.audio.channels
-    // Streamlabs' devices all arrive as "the default one", so one of each kind is enough.
+    // Streamlabs' devices all arrive as "the default one", so one of each kind
+    // is enough; programs are one each, and the game strip is one at most.
+    const same = (a: AudioChannel, b: AudioChannel): boolean =>
+      a.kind === b.kind && (a.kind === 'game' || a.deviceId.toLowerCase() === b.deviceId.toLowerCase())
     const fresh = result.channels.filter(
-      (c, i, all) =>
-        !have.some((h) => h.kind === c.kind && h.deviceId === c.deviceId) &&
-        all.findIndex((o) => o.kind === c.kind && o.deviceId === c.deviceId) === i
+      (c, i, all) => !have.some((h) => same(h, c)) && all.findIndex((o) => same(o, c)) === i
     )
     next = { ...next, audio: { ...next.audio, channels: [...have, ...fresh] } }
   }

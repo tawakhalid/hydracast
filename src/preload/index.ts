@@ -23,6 +23,7 @@ import type { UpdateState } from '@shared/update'
 import type { GameTarget } from '@shared/gamematch'
 import type { GpuInfo, IngestServerInfo } from '@shared/types'
 import type {
+  AudioApp,
   AudioDevice,
   BrowserFrame,
   BrowserInput,
@@ -161,7 +162,12 @@ const api = {
 
   /** The PC's output devices, the default one first. */
   listOutputDevices: (): Promise<AudioDevice[]> => ipcRenderer.invoke('studio:output-devices'),
-  /** Starts capturing what an output device plays; answers with its sample rate. */
+  /** Running programs that could be put on the mixer, those playing sound first. */
+  listAudioApps: (): Promise<AudioApp[]> => ipcRenderer.invoke('studio:audio-apps'),
+  /**
+   * Starts capturing what an output device plays - or one program, by an
+   * `app:` or `window:` id; answers with its sample rate.
+   */
   openOutputCapture: (deviceId: string): Promise<{ rate: number; error: string }> =>
     ipcRenderer.invoke('studio:output-open', deviceId),
   closeOutputCapture: (deviceId: string): void => ipcRenderer.send('studio:output-close', deviceId),
