@@ -4,8 +4,9 @@ import { supportsChat } from '@shared/types'
 import { KickChat } from './kick'
 import { TwitchChat } from './twitch'
 import { YouTubeChat } from './youtube'
+import { YouTubeWebChat } from './youtube-web'
 
-type Connector = TwitchChat | YouTubeChat | KickChat
+type Connector = TwitchChat | YouTubeChat | YouTubeWebChat | KickChat
 
 /**
  * Owns one chat connector per platform and merges every message into a single
@@ -73,7 +74,11 @@ export class ChatManager extends EventEmitter {
       case 'twitch':
         return new TwitchChat(platform)
       case 'youtube':
-        return new YouTubeChat(platform)
+        // The Data API when the user has given a key; otherwise the same feed
+        // youtube.com's own chat window reads, which needs no key at all.
+        return (platform.chat.youtubeApiKey || '').trim()
+          ? new YouTubeChat(platform)
+          : new YouTubeWebChat(platform)
       case 'kick':
         return new KickChat(platform)
       default:

@@ -1,5 +1,6 @@
 import { EventEmitter } from 'events'
 import type { ActivityEvent, ActivityKind, ChatMessage, Platform } from '@shared/types'
+import { isChannelId, liveVideoOnChannel } from './youtube-web'
 
 const API = 'https://www.googleapis.com/youtube/v3'
 
@@ -103,6 +104,8 @@ export class YouTubeChat extends EventEmitter {
 
     const channelId = (this.platform.chat.youtubeChannelId || '').trim()
     if (!channelId) return null
+    // A handle or URL is not something the API can search by; the public page can.
+    if (!isChannelId(channelId)) return liveVideoOnChannel(channelId)
 
     const url =
       `${API}/search?part=id&channelId=${encodeURIComponent(channelId)}` +

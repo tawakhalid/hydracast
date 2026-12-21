@@ -2,6 +2,7 @@ import { EventEmitter } from 'events'
 import type { LogEntry, Platform, ViewerCount } from '@shared/types'
 import { supportsViewerCount } from '@shared/types'
 import { BROWSER_HEADERS, browserFetch } from './http'
+import { isChannelId, liveVideoOnChannel } from './chat/youtube-web'
 
 /**
  * Concurrent viewer counts, sampled per destination while it is live.
@@ -371,6 +372,11 @@ export class ViewerCounter extends EventEmitter {
 
     const channelId = (platform.chat.youtubeChannelId || '').trim()
     if (!channelId) throw new Error('No YouTube video or channel id set')
+    if (!isChannelId(channelId)) {
+      const live = await liveVideoOnChannel(channelId)
+      if (!live) throw new Error('No active YouTube broadcast found')
+      return live
+    }
 
     const url =
       `${YOUTUBE_API}/search?part=id&channelId=${encodeURIComponent(channelId)}` +

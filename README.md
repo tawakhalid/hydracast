@@ -340,9 +340,13 @@ Twitch, YouTube and Kick messages are merged into one feed, each tagged with its
 and the timestamp the platform itself assigned to the message.
 
 - **Twitch** — anonymous read-only IRC. Just enter the channel name; no token, no login.
-- **YouTube** — needs a YouTube Data API v3 key. Give it a video id or a channel id (the channel
-  id auto-discovers the active broadcast). Polling honours the interval the API returns so it
-  does not burn quota.
+- **YouTube** — no key, no login. Enter your `@handle`, channel id or channel URL and the feed
+  finds whatever is live on it, waiting and checking every 30 seconds if you are not live yet (a
+  video id pins it to one broadcast). It reads the unfiltered "Live chat" view the way
+  youtube.com's own chat window does, including Super Chats, stickers and memberships. That feed
+  is not documented, so it can change without notice; the connector reports which step broke.
+  A YouTube Data API v3 key is the fallback: with one set, chat goes through Google's official API
+  instead, and the viewer count is shown.
 - **Kick** — read-only over Kick's public Pusher socket; enter the channel name, no login. The
   chatroom id is looked up automatically, but that lookup sits behind Cloudflare. If the feed
   reports a challenge, open `kick.com/api/v2/channels/<your-channel>` in a browser and paste the

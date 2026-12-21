@@ -1,6 +1,6 @@
 {
   "name": "hydracast",
-  "version": "2.0.10",
+  "version": "2.0.11",
   "description": "Hydracast - free multi-platform live broadcast studio and relay",
   "main": "./out/main/index.js",
   "author": {
@@ -17,7 +17,7 @@
     "dist": "electron-vite build && electron-builder --win --publish never",
     "dist:portable": "electron-vite build && electron-builder --win portable --publish never",
     "test": "npm run test:ci && npm run test:pipeline && npm run test:updater",
-    "test:ci": "npm run test:layout && npm run test:studio && npm run test:gamematch && npm run test:packs && npm run test:account && npm run test:recording && npm run test:slobs && npm run test:kick && npm run test:activity && npm run test:viewers && npm run test:auth && npm run test:kick-auth && npm run test:secrets && npm run test:gpus && npm run test:loopback",
+    "test:ci": "npm run test:layout && npm run test:studio && npm run test:gamematch && npm run test:packs && npm run test:account && npm run test:recording && npm run test:slobs && npm run test:kick && npm run test:youtube && npm run test:activity && npm run test:viewers && npm run test:auth && npm run test:kick-auth && npm run test:secrets && npm run test:gpus && npm run test:loopback",
     "test:activity": "esbuild test/activity.test.ts --bundle --platform=node --format=cjs --outfile=test/.activity.cjs --alias:electron=./test/electron-stub.js --alias:@shared=./src/shared && node test/.activity.cjs",
     "test:stacking": "electron test/stacking.test.js",
     "test:studio": "esbuild test/studio.test.ts --bundle --platform=node --format=cjs --outfile=test/.studio.cjs --alias:@shared=./src/shared && node test/.studio.cjs",
@@ -30,6 +30,7 @@
     "test:layout": "esbuild test/layout.test.ts --bundle --platform=node --format=cjs --outfile=test/.layout.cjs --alias:@shared=./src/shared && node test/.layout.cjs",
     "test:viewers": "esbuild test/viewers.test.ts --bundle --platform=node --format=cjs --outfile=test/.viewers.cjs --alias:electron=./test/electron-stub.js --alias:@shared=./src/shared && node test/.viewers.cjs",
     "test:kick": "esbuild test/kick.test.ts --bundle --platform=node --format=cjs --outfile=test/.kick.cjs --alias:electron=./test/electron-stub.js --alias:@shared=./src/shared && node test/.kick.cjs",
+    "test:youtube": "esbuild test/youtube-web.test.ts --bundle --platform=node --format=cjs --outfile=test/.youtube-web.cjs --alias:electron=./test/electron-stub.js --alias:@shared=./src/shared && node test/.youtube-web.cjs",
     "test:pipeline": "esbuild test/pipeline.test.ts --bundle --platform=node --format=cjs --outfile=test/.pipeline.cjs --external:electron --external:node-media-server --alias:@shared=./src/shared && node test/.pipeline.cjs",
     "test:auth": "esbuild test/auth.test.ts --bundle --platform=node --format=cjs --outfile=test/.auth.cjs --alias:electron=./test/electron-stub.js --alias:@shared=./src/shared && node test/.auth.cjs",
     "test:kick-auth": "esbuild test/kick-auth.test.ts --bundle --platform=node --format=cjs --outfile=test/.kick-auth.cjs --alias:electron=./test/electron-stub.js --alias:@shared=./src/shared && node test/.kick-auth.cjs",

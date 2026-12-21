@@ -867,8 +867,33 @@ export default function SettingsModal({
 
                   {p.kind === 'youtube' && (
                     <>
-                      <div className="field">
-                        <label>YouTube Data API key</label>
+                      <div className="row c2">
+                        <div className="field" style={{ marginBottom: 0 }}>
+                          <label>Channel</label>
+                          <input
+                            className="input mono"
+                            placeholder="@yourchannel or UCxxxxxxxxxxxxxxxx"
+                            value={p.chat.youtubeChannelId ?? ''}
+                            onChange={(e) => patchChat(p.id, { youtubeChannelId: e.target.value })}
+                          />
+                        </div>
+                        <div className="field" style={{ marginBottom: 0 }}>
+                          <label>...or live video id or URL</label>
+                          <input
+                            className="input mono"
+                            placeholder="dQw4w9WgXcQ"
+                            value={p.chat.youtubeVideoId ?? ''}
+                            onChange={(e) => patchChat(p.id, { youtubeVideoId: e.target.value })}
+                          />
+                        </div>
+                      </div>
+                      <div className="hint" style={{ marginTop: 8 }}>
+                        Reading chat needs no key or login: enter your @handle, channel id or
+                        channel URL and the feed finds whatever is live on it, waiting if you are
+                        not live yet. A video id pins it to one broadcast instead.
+                      </div>
+                      <div className="field" style={{ marginTop: 12 }}>
+                        <label>YouTube Data API key (optional)</label>
                         <input
                           className="input mono"
                           type="password"
@@ -877,30 +902,11 @@ export default function SettingsModal({
                           onChange={(e) => patchChat(p.id, { youtubeApiKey: e.target.value })}
                         />
                       </div>
-                      <div className="row c2">
-                        <div className="field" style={{ marginBottom: 0 }}>
-                          <label>Live video id or URL</label>
-                          <input
-                            className="input mono"
-                            placeholder="dQw4w9WgXcQ"
-                            value={p.chat.youtubeVideoId ?? ''}
-                            onChange={(e) => patchChat(p.id, { youtubeVideoId: e.target.value })}
-                          />
-                        </div>
-                        <div className="field" style={{ marginBottom: 0 }}>
-                          <label>...or channel id (auto-detect)</label>
-                          <input
-                            className="input mono"
-                            placeholder="UCxxxxxxxxxxxxxxxx"
-                            value={p.chat.youtubeChannelId ?? ''}
-                            onChange={(e) => patchChat(p.id, { youtubeChannelId: e.target.value })}
-                          />
-                        </div>
-                      </div>
                       <div className="hint" style={{ marginTop: 8 }}>
-                        Create a key in Google Cloud Console with the YouTube Data API v3 enabled.
-                        Chat polling respects the interval the API returns, and the viewer count is
-                        sampled once a minute, to protect your quota.
+                        With a key, chat is read through Google's official API instead, and the
+                        viewer count is shown. The keyless feed is the one youtube.com&apos;s own
+                        chat window uses; it is not documented, so if YouTube changes it the chat
+                        status says what broke and a key is the fallback.
                       </div>
                     </>
                   )}
