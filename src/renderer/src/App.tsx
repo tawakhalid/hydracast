@@ -5,6 +5,7 @@ import type {
   AppConfig,
   AppSettings,
   ArrangedColumn,
+  OAuthClientConfig,
   ArrangedGroup,
   ChatMessage,
   LayoutValues,
@@ -670,11 +671,11 @@ export default function App() {
     [config, snapshot.auth, dismissedStale]
   )
 
-  const connectAccount = async (id: string) => {
+  const connectAccount = async (id: string, oauth?: OAuthClientConfig) => {
     setConnecting(id)
     setAuthBusy(id)
     try {
-      await window.hydracast.connectAccount(id)
+      await window.hydracast.connectAccount(id, oauth)
     } finally {
       setAuthBusy(null)
     }
@@ -1717,7 +1718,7 @@ export default function App() {
             onRemovePlatform={(id) => void removePlatform(id)}
             auth={snapshot.auth}
             authBusy={authBusy}
-            onConnect={(id) => void connectAccount(id)}
+            onConnect={(id, oauth) => void connectAccount(id, oauth)}
             onDisconnect={(id) => void disconnectAccount(id)}
             onRefreshKey={(id) => void refreshStreamKey(id)}
           />

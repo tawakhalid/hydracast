@@ -83,6 +83,19 @@ export interface Platform {
   chat: ChatConfig
   /** Optional: only the platforms in `VIEWER_CAPABLE` read anything from it. */
   viewers?: ViewerConfig
+  /** The user's own OAuth client, for platforms Hydracast ships none for (YouTube). */
+  oauth?: OAuthClientConfig
+}
+
+/**
+ * An OAuth client the user created themselves. YouTube only: Google caps an
+ * unverified project that can send chat at 100 users, so Hydracast cannot ship
+ * one client for every download, and each user brings their own instead.
+ */
+export interface OAuthClientConfig {
+  clientId?: string
+  /** Sealed at rest with the other secrets. */
+  clientSecret?: string
 }
 
 /** A movable panel in the broadcast workspace. */
@@ -486,7 +499,7 @@ export interface AuthStatus {
 }
 
 /** Platforms that can be connected with a login rather than pasted keys. */
-export const AUTH_CAPABLE: PlatformKind[] = ['twitch', 'kick']
+export const AUTH_CAPABLE: PlatformKind[] = ['twitch', 'kick', 'youtube']
 
 export function supportsAuth(kind: PlatformKind): boolean {
   return AUTH_CAPABLE.includes(kind)
@@ -541,8 +554,8 @@ export interface StreamInfoPatch {
 
 /**
  * Twitch and Kick both allow a logged-in client to set these. YouTube does too,
- * but its login is deliberately not built, so it is absent here rather than
- * offered and then failing.
+ * but not yet here: its title lives on the broadcast and its category is not a
+ * game, so it is absent rather than offered and then failing.
  */
 export const STREAM_INFO_CAPABLE: PlatformKind[] = ['twitch', 'kick']
 

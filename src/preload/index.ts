@@ -3,6 +3,7 @@ import type {
   ActivityEvent,
   AppConfig,
   AuthStatus,
+  OAuthClientConfig,
   CategoryOption,
   ChatMessage,
   CheckResult,
@@ -50,8 +51,9 @@ const api = {
   startBroadcast: (): Promise<void> => ipcRenderer.invoke('broadcast:start'),
   stopBroadcast: (): Promise<void> => ipcRenderer.invoke('broadcast:stop'),
 
-  connectAccount: (id: string): Promise<Record<string, AuthStatus>> =>
-    ipcRenderer.invoke('auth:connect', id),
+  /** `oauth` is the YouTube client as typed, which may not be saved yet. */
+  connectAccount: (id: string, oauth?: OAuthClientConfig): Promise<Record<string, AuthStatus>> =>
+    ipcRenderer.invoke('auth:connect', id, oauth),
   disconnectAccount: (id: string): Promise<AppConfig> => ipcRenderer.invoke('auth:disconnect', id),
   cancelConnect: (id: string): Promise<boolean> => ipcRenderer.invoke('auth:cancel', id),
   refreshStreamKey: (id: string): Promise<AppConfig> => ipcRenderer.invoke('auth:refresh-key', id),

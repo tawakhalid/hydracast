@@ -2,6 +2,7 @@ import type { Platform, SendOutcome } from '@shared/types'
 import { BROWSER_HEADERS, browserFetch } from '../http'
 import type { AuthSession } from '../auth/session'
 import { TWITCH_CLIENT_ID } from '../auth/device'
+import { fetchActiveChat, sendChatMessage, YOUTUBE_MAX_MESSAGE_LEN, YOUTUBE_SCOPE } from '../auth/google'
 
 /**
  * Sending chat as the logged-in user.
@@ -51,8 +52,17 @@ export function readKickSendResult(body: unknown): { ok: boolean; detail?: strin
 /** Both platforms reject anything longer; saying so beats a silent truncation. */
 export const MAX_MESSAGE_LEN = 500
 
+/** How long a looked-up YouTube chat id is reused before asking again. */
+const YOUTUBE_CHAT_TTL_MS = 10 * 60_000
+
 export class ChatSender {
   private session: AuthSession
+  /**
+   * The live chat a YouTube message goes to, per destination. Looking it up
+   * costs a quota call, so it is reused for a while and dropped on any failure,
+   * which is also what a new broadcast with a new chat looks like.
+   */
+  private youtubeChats = new Map<string, { liveChatId: string; at: number }>()
 
   constructor(session: AuthSession) {
     this.session = session
@@ -69,15 +79,19 @@ export class ChatSender {
     if (message.length > MAX_MESSAGE_LEN) {
       return { ...base, ok: false, detail: `Too long - ${message.length}/${MAX_MESSAGE_LEN}` }
     }
-    if (platform.kind !== 'twitch' && platform.kind !== 'kick') {
+    if (platform.kind !== 'twitch' && platform.kind !== 'kick' && platform.kind !== 'youtube') {
       return { ...base, ok: false, detail: `Sending to ${platform.name} is not supported yet` }
+    }
+    if (platform.kind === 'youtube' && message.length > YOUTUBE_MAX_MESSAGE_LEN) {
+      return { ...base, ok: false, detail: `Too long for YouTube - ${message.length}/${YOUTUBE_MAX_MESSAGE_LEN}` }
     }
 
     const account = this.session.account(platform.id)
     if (!account) {
       return { ...base, ok: false, detail: `Connect your ${platform.name} account to send` }
     }
-    const writeScope = platform.kind === 'kick' ? 'chat:write' : 'user:write:chat'
+    const writeScope =
+      platform.kind === 'kick' ? 'chat:write' : platform.kind === 'youtube' ? YOUTUBE_SCOPE : 'user:write:chat'
     if (!account.scopes.includes(writeScope)) {
       return { ...base, ok: false, detail: 'Reconnect to grant permission to send chat' }
     }
@@ -87,6 +101,7 @@ export class ChatSender {
       if (!token) return { ...base, ok: false, detail: 'Session expired - connect again' }
 
       if (platform.kind === 'kick') return await this.sendKick(base, account, message, token)
+      if (platform.kind === 'youtube') return await this.sendYouTube(base, message, token)
 
       const res = await browserFetch(HELIX_MESSAGES, {
         method: 'POST',
@@ -158,6 +173,32 @@ export class ChatSender {
     }
     const result = readKickSendResult(body)
     return { ...base, ok: result.ok, detail: result.detail }
+  }
+
+  /**
+   * YouTube's equivalent: find the chat of the broadcast on air, then post to
+   * it. The message comes back through the chat reader like anyone else's, so
+   * there is no echo here either.
+   */
+  private async sendYouTube(
+    base: { platformId: string; kind: SendOutcome['kind'] },
+    message: string,
+    token: string
+  ): Promise<SendOutcome> {
+    let cached = this.youtubeChats.get(base.platformId)
+    if (!cached || Date.now() - cached.at > YOUTUBE_CHAT_TTL_MS) {
+      const { liveChatId } = await fetchActiveChat(token)
+      if (!liveChatId) return { ...base, ok: false, detail: 'You are not live on YouTube' }
+      cached = { liveChatId, at: Date.now() }
+      this.youtubeChats.set(base.platformId, cached)
+    }
+    try {
+      await sendChatMessage(token, cached.liveChatId, message)
+      return { ...base, ok: true }
+    } catch (err) {
+      this.youtubeChats.delete(base.platformId)
+      return { ...base, ok: false, detail: (err as Error).message }
+    }
   }
 
   /*

@@ -9,6 +9,7 @@ import type {
   GpuInfo,
   PreviewQuality,
   RenderGpu,
+  OAuthClientConfig,
   Platform,
   PlatformKind,
   StreamInfo
@@ -58,7 +59,8 @@ interface Props {
   auth: Record<string, AuthStatus>
   /** Platform id whose auth action is in flight, so buttons can disable. */
   authBusy: string | null
-  onConnect: (platformId: string) => void
+  /** `oauth` carries a YouTube client typed here but not saved yet. */
+  onConnect: (platformId: string, oauth?: OAuthClientConfig) => void
   onDisconnect: (platformId: string) => void
   onRefreshKey: (platformId: string) => void
 }
@@ -343,27 +345,73 @@ export default function SettingsModal({
                                     onDisconnect={() => onDisconnect(p.id)}
                                     onRefreshKey={() => onRefreshKey(p.id)}
                                   />
-                                  <StreamInfoCard
-                                    platform={p}
-                                    fallback={{
-                                      title: titleFor(draft.settings.streamInfo, p.id),
-                                      categoryId:
-                                        draft.settings.streamInfo.categories[p.id]?.id ?? '',
-                                      categoryName:
-                                        draft.settings.streamInfo.categories[p.id]?.name ?? ''
-                                    }}
-                                    onApplied={(info) => rememberApplied(p.id, info)}
-                                  />
+                                  {supportsStreamInfo(p.kind) && (
+                                    <StreamInfoCard
+                                      platform={p}
+                                      fallback={{
+                                        title: titleFor(draft.settings.streamInfo, p.id),
+                                        categoryId:
+                                          draft.settings.streamInfo.categories[p.id]?.id ?? '',
+                                        categoryName:
+                                          draft.settings.streamInfo.categories[p.id]?.name ?? ''
+                                      }}
+                                      onApplied={(info) => rememberApplied(p.id, info)}
+                                    />
+                                  )}
                                 </>
                               ) : (
+                                <>
+                                {p.kind === 'youtube' && (
+                                  <div className="google-client">
+                                    <div className="row c2">
+                                      <div className="field" style={{ marginBottom: 0 }}>
+                                        <label>Google OAuth client ID</label>
+                                        <input
+                                          className="input mono"
+                                          placeholder="xxxxxxxx.apps.googleusercontent.com"
+                                          value={p.oauth?.clientId ?? ''}
+                                          onChange={(e) =>
+                                            patchPlatform(p.id, {
+                                              oauth: { ...p.oauth, clientId: e.target.value.trim() }
+                                            })
+                                          }
+                                        />
+                                      </div>
+                                      <div className="field" style={{ marginBottom: 0 }}>
+                                        <label>Client secret</label>
+                                        <input
+                                          className="input mono"
+                                          type="password"
+                                          placeholder="GOCSPX-..."
+                                          value={p.oauth?.clientSecret ?? ''}
+                                          onChange={(e) =>
+                                            patchPlatform(p.id, {
+                                              oauth: { ...p.oauth, clientSecret: e.target.value.trim() }
+                                            })
+                                          }
+                                        />
+                                      </div>
+                                    </div>
+                                    <div className="hint" style={{ marginTop: 8 }}>
+                                      YouTube logins go through a Google project of your own:
+                                      in console.cloud.google.com create a project, enable the
+                                      YouTube Data API v3, set up the OAuth consent screen
+                                      (External, then <strong>Publish app</strong> - left in
+                                      Testing, Google ends the login every 7 days), and create an
+                                      OAuth client ID of type <strong>Desktop app</strong>. Paste
+                                      its ID and secret here and save, then Connect.
+                                    </div>
+                                  </div>
+                                )}
                                 <div className="connect-cta">
                                   <div style={{ flex: 1, minWidth: 0 }}>
                                     <div style={{ fontWeight: 700, fontSize: 13 }}>
                                       Connect your {p.name} account
                                     </div>
                                     <div className="hint" style={{ margin: '3px 0 0' }}>
-                                      Fills in the stream key and channel below, shows your viewer
-                                      count, and lets you send chat from the composer.
+                                      {p.kind === 'youtube'
+                                        ? 'Fills in the stream key YouTube Studio is using and your channel, shows your viewer count, and lets you send chat from the composer.'
+                                        : 'Fills in the stream key and channel below, shows your viewer count, and lets you send chat from the composer.'}
                                     </div>
                                     {auth[p.id]?.state === 'error' && (
                                       <div className="connect-inline-err">{auth[p.id]?.detail}</div>
@@ -371,12 +419,13 @@ export default function SettingsModal({
                                   </div>
                                   <button
                                     className="btn primary"
-                                    onClick={() => onConnect(p.id)}
+                                    onClick={() => onConnect(p.id, p.kind === 'youtube' ? p.oauth : undefined)}
                                     disabled={authBusy === p.id || auth[p.id]?.state === 'pending'}
                                   >
                                     {auth[p.id]?.state === 'pending' ? 'Waiting...' : 'Connect'}
                                   </button>
                                 </div>
+                                </>
                               )}
                             </>
                           )}

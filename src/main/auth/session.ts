@@ -1,6 +1,6 @@
 import { EventEmitter } from 'events'
 import { shell } from 'electron'
-import type { AuthAccount, AuthStatus, LogEntry, Platform } from '@shared/types'
+import type { AuthAccount, AuthStatus, LogEntry, OAuthClientConfig, Platform } from '@shared/types'
 import { supportsAuth } from '@shared/types'
 import { BROWSER_HEADERS, browserFetch } from '../http'
 import { TokenStore, type StoredToken } from './store'
@@ -22,6 +22,19 @@ import {
   refreshKickTokens,
   KICK_SCOPES
 } from './kick'
+import {
+  buildAuthUrl as buildGoogleAuthUrl,
+  checkClient,
+  exchangeCode as exchangeGoogleCode,
+  fetchIngest,
+  openCallback,
+  readChannel,
+  refreshGoogleTokens,
+  revokeGoogleToken,
+  youtubeApi,
+  YOUTUBE_SCOPES,
+  type GoogleClient
+} from './google'
 
 /**
  * Owns every connected account: the login flow, token refresh, and the two
@@ -138,9 +151,13 @@ export class AuthSession extends EventEmitter {
 
   /* ------------------------------------------------------------ connect ---*/
 
-  async connect(platformId: string): Promise<void> {
+  async connect(platformId: string, oauth?: OAuthClientConfig): Promise<void> {
     const platform = this.platforms.get(platformId)
     if (!platform || !supportsAuth(platform.kind)) return
+    // The client as typed in Settings, which need not be saved yet.
+    if (platform.kind === 'youtube' && oauth) {
+      this.platforms.set(platformId, { ...platform, oauth: { ...oauth } })
+    }
 
     this.cancel(platformId)
     this.status.set(platformId, { platformId, state: 'pending' })
@@ -151,6 +168,10 @@ export class AuthSession extends EventEmitter {
     // redirect back. Only the outcome is shared.
     if (platform.kind === 'kick') {
       await this.connectKick(platformId)
+      return
+    }
+    if (platform.kind === 'youtube') {
+      await this.connectYouTube(platformId)
       return
     }
 
@@ -313,6 +334,97 @@ export class AuthSession extends EventEmitter {
     }
   }
 
+  /** The OAuth client pasted into this destination's settings. */
+  private googleClient(platformId: string): GoogleClient {
+    const oauth = this.platforms.get(platformId)?.oauth
+    return { clientId: oauth?.clientId ?? '', clientSecret: oauth?.clientSecret ?? '' }
+  }
+
+  /**
+   * YouTube's half: the same browser-and-loopback shape as Kick's, against the
+   * user's own Google client. The listener takes a free port first, because
+   * the redirect URI carries the port and goes into the consent URL.
+   */
+  private async connectYouTube(platformId: string): Promise<void> {
+    const platform = this.platforms.get(platformId)
+    if (!platform) return
+
+    const client = this.googleClient(platformId)
+    const problem = checkClient(client)
+    if (problem) {
+      this.fail(platformId, problem)
+      return
+    }
+
+    const pkce = createPkce()
+    let listener: Awaited<ReturnType<typeof openCallback>>
+    try {
+      listener = await openCallback(pkce.state)
+    } catch (err) {
+      this.fail(platformId, `Could not open a port for the login - ${(err as Error).message}`)
+      return
+    }
+    const entry: Pending = { platformId, timer: null, cancelled: false, cancel: listener.cancel }
+    this.pending.set(platformId, entry)
+
+    const url = buildGoogleAuthUrl(client, listener.redirectUri, pkce)
+    this.status.set(platformId, {
+      platformId,
+      state: 'pending',
+      verification: { userCode: '', url, expiresAt: Date.now() + 5 * 60_000 }
+    })
+    this.touch()
+    this.log('info', `${platform.name}: approve the login in your browser`)
+
+    try {
+      await shell.openExternal(url)
+    } catch (err) {
+      listener.cancel()
+      this.fail(platformId, `Could not open your browser - ${(err as Error).message}`)
+      return
+    }
+
+    const outcome = await listener.result
+    if (entry.cancelled) return
+    this.pending.delete(platformId)
+    if (outcome.status !== 'code') {
+      this.fail(platformId, outcome.detail)
+      return
+    }
+
+    try {
+      const tokens = await exchangeGoogleCode(client, outcome.code, pkce.verifier, listener.redirectUri)
+      if (!tokens.refreshToken) {
+        throw new Error('Google returned no refresh token - remove Hydracast from your Google account permissions and connect again')
+      }
+      const channel = readChannel(await youtubeApi('/channels?part=snippet&mine=true', tokens.accessToken))
+      if (!channel) throw new Error('This Google account has no YouTube channel')
+
+      const token: StoredToken = {
+        kind: 'youtube',
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+        expiresAt: tokens.expiresAt,
+        scopes: tokens.scopes.length ? tokens.scopes : YOUTUBE_SCOPES,
+        ...channel
+      }
+      this.store.set(platformId, token)
+      this.status.set(platformId, { platformId, state: 'connected', account: accountOf(token) })
+      this.touch()
+      this.log('success', `${platform.name}: connected as ${channel.displayName}`)
+      this.emit('oauth-client', platformId, {
+        clientId: client.clientId.trim(),
+        clientSecret: client.clientSecret.trim()
+      })
+
+      // The channel id is what the keyless chat reader looks up.
+      this.emit('identity', platformId, channel.userId)
+      await this.pullStreamKey(platformId)
+    } catch (err) {
+      this.fail(platformId, (err as Error).message)
+    }
+  }
+
   private async completeConnect(
     platformId: string,
     tokens: Awaited<ReturnType<typeof refreshTokens>>
@@ -355,6 +467,28 @@ export class AuthSession extends EventEmitter {
     const token = this.store.get(platformId)
     const platform = this.platforms.get(platformId)
     if (!token || !platform) return ''
+
+    if (token.kind === 'youtube') {
+      try {
+        const access = await this.ensureToken(platformId)
+        if (!access) return ''
+        const ingest = await fetchIngest(access)
+        // The server stays the user's choice: YouTube's answer is always the
+        // primary ingest, which would undo a nearer server picked in Settings.
+        this.emit('stream-key', platformId, ingest.streamKey)
+        const named = ingest.name ? ` "${ingest.name}"` : ''
+        this.log(
+          'success',
+          ingest.bound
+            ? `${platform.name}: stream key${named} filled in - the one YouTube Studio's live dashboard is using`
+            : `${platform.name}: stream key${named} filled in from your account`
+        )
+        return ingest.streamKey
+      } catch (err) {
+        this.log('warn', `${platform.name}: could not read the stream key - ${(err as Error).message}`)
+        return ''
+      }
+    }
 
     if (token.kind === 'kick') {
       try {
@@ -414,12 +548,15 @@ export class AuthSession extends EventEmitter {
       const next =
         token.kind === 'kick'
           ? await refreshKickTokens(token.refreshToken)
-          : await refreshTokens(TWITCH_CLIENT_ID, token.refreshToken)
+          : token.kind === 'youtube'
+            ? await refreshGoogleTokens(this.googleClient(platformId), token.refreshToken)
+            : await refreshTokens(TWITCH_CLIENT_ID, token.refreshToken)
       // The old refresh token is now dead; persisting the replacement is what
       // keeps the account connected across restarts.
       this.store.update(platformId, {
         accessToken: next.accessToken,
-        refreshToken: next.refreshToken,
+        // Google keeps the same refresh token and sends none back.
+        refreshToken: next.refreshToken || token.refreshToken,
         expiresAt: next.expiresAt,
         scopes: next.scopes
       })
@@ -494,6 +631,8 @@ export class AuthSession extends EventEmitter {
     // Kick publishes no revocation endpoint, so its tokens are simply dropped
     // and left to expire; Twitch's are revoked so the session really ends.
     if (token && token.kind === 'twitch') await revokeToken(TWITCH_CLIENT_ID, token.accessToken)
+    // Revoking the refresh token ends the whole grant on Google's side.
+    if (token && token.kind === 'youtube') await revokeGoogleToken(token.refreshToken || token.accessToken)
     this.store.remove(platformId)
     this.status.set(platformId, { platformId, state: 'disconnected' })
     this.touch()

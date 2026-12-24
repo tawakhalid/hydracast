@@ -20,6 +20,7 @@ import type {
   AppSettings,
   ChatMessage,
   LogEntry,
+  OAuthClientConfig,
   Platform,
   PlatformKind,
   Snapshot,
@@ -483,7 +484,14 @@ async function bootServices(): Promise<void> {
     // Each platform keeps its channel in its own field; writing the Twitch one
     // for every kind left a connected Kick account with its channel unset and a
     // Twitch channel it never had.
-    const field = platform.kind === 'kick' ? 'kickChannel' : 'twitchChannel'
+    // YouTube's identity is the channel id, which the keyless chat reader finds
+    // the live broadcast by.
+    const field =
+      platform.kind === 'kick'
+        ? 'kickChannel'
+        : platform.kind === 'youtube'
+          ? 'youtubeChannelId'
+          : 'twitchChannel'
     if (platform.chat[field] === login) return
     applyPlatform(platformId, {
       chat: { ...platform.chat, [field]: login }
@@ -494,6 +502,14 @@ async function bootServices(): Promise<void> {
     const platform = getConfig().platforms.find((p) => p.id === platformId)
     if (!platform || platform.url === url) return
     applyPlatform(platformId, { url })
+  })
+  // A YouTube client typed into Settings is used before it is saved; once it
+  // has worked it is kept, since every hourly refresh needs it again.
+  auth.on('oauth-client', (platformId: string, oauth: OAuthClientConfig) => {
+    const platform = getConfig().platforms.find((p) => p.id === platformId)
+    if (!platform) return
+    if (platform.oauth?.clientId === oauth.clientId && platform.oauth?.clientSecret === oauth.clientSecret) return
+    applyPlatform(platformId, { oauth: { ...oauth } })
   })
   auth.on('stream-key', (platformId: string, streamKey: string) => {
     const platform = getConfig().platforms.find((p) => p.id === platformId)
@@ -897,8 +913,8 @@ function registerIpc(): void {
   ipcMain.handle('broadcast:start', () => holdingFeed(startBroadcast))
   ipcMain.handle('broadcast:stop', () => stopBroadcast())
 
-  ipcMain.handle('auth:connect', async (_e, id: string) => {
-    await auth.connect(id)
+  ipcMain.handle('auth:connect', async (_e, id: string, oauth?: OAuthClientConfig) => {
+    await auth.connect(id, oauth)
     return auth.getStatus()
   })
   ipcMain.handle('auth:disconnect', async (_e, id: string) => {

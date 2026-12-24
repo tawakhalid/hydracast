@@ -134,8 +134,9 @@ export default function ConnectModal({ platform, status, onCancel, onCopied }: P
 
         <div className="connect-actions">
           <div className="hint" style={{ flex: 1, margin: 0 }}>
-            Hydracast never sees your password. It asks only to read your stream key, set your title
-            and category, send chat as you, and see follows, subs and cheers. The access it gets is
+            {platform.kind === 'youtube'
+              ? 'Hydracast never sees your password. It uses the access only to read your stream key and viewer count and to send chat as you - Google describes it more broadly, because that one permission also covers editing videos, which Hydracast never does. The login goes through your own Google project, so Google warns that the app is unverified; continue past it. The access it gets is '
+              : 'Hydracast never sees your password. It asks only to read your stream key, set your title and category, send chat as you, and see follows, subs and cheers. The access it gets is '}
             kept encrypted on this PC, and you can remove it from {platform.name}&apos;s settings at any time.{' '}
             <a href="#" onClick={(e) => (e.preventDefault(), void window.hydracast.openExternal(`${DEFAULT_SITE_URL}/help/accounts`))}>
               How this works

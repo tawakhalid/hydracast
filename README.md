@@ -362,8 +362,8 @@ Click a platform chip to mute that source in the feed, double-click it to reconn
 
 ## Connecting your account
 
-**Twitch** and **Kick** destinations can be connected with a login instead of
-hand-copied credentials. Settings > Destinations > **Automated destination** >
+**Twitch**, **Kick** and **YouTube** destinations can be connected with a login
+instead of hand-copied credentials. Settings > Destinations > **Automated destination** >
 **Connect**, and Hydracast fills in the rest:
 
 - your channel name, so chat needs no typing
@@ -389,9 +389,29 @@ Disconnect revokes the token with Twitch; Kick publishes no revocation endpoint,
 so its tokens are dropped locally and left to expire.
 
 Manual setup is still there under "Set up manually instead" for anyone who would
-rather not connect an account. YouTube remains manual: its scopes are
-*sensitive*, which caps an unverified Google project at 100 users for its
-lifetime - a worse outcome than typing a stream key.
+rather not connect an account.
+
+### YouTube logs in through your own Google project
+
+The permission that sends chat is *sensitive* to Google, which caps an
+unverified project at 100 users for its lifetime, so Hydracast cannot ship one
+client for every download. Each user brings their own instead, once:
+
+1. In [console.cloud.google.com](https://console.cloud.google.com) create a
+   project and enable the **YouTube Data API v3**.
+2. Set up the **OAuth consent screen** as *External*, then **Publish app**. Left
+   in *Testing*, Google ends every login after seven days.
+3. Create an **OAuth client ID** of type **Desktop app**.
+4. Paste its ID and secret into the YouTube destination and press **Connect**.
+   Google warns that the app is unverified - it is your own, so continue.
+
+A connected YouTube account fills in the stream key **YouTube Studio's live
+dashboard is using** - the key chosen in its Key menu - so a key reset or a
+second key no longer leaves Hydracast streaming somewhere nobody is watching;
+press **Refresh stream key** after changing it. It also fills in the channel
+for chat, sends chat from the composer (`/yt hello`), and gives the viewer count
+without an API key. The client secret is sealed with the other secrets.
+Disconnect revokes the login with Google.
 
 ### Kick needs one piece of infrastructure
 

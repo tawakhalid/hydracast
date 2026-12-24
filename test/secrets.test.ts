@@ -49,7 +49,8 @@ const config: AppConfig = {
       enabled: false,
       video: { ...DEFAULT_VIDEO },
       chat: { enabled: true, youtubeApiKey: 'AIza-YOUTUBE' },
-      viewers: {}
+      viewers: {},
+      oauth: { clientId: 'public.apps.googleusercontent.com', clientSecret: 'GOCSPX-GOOGLE' }
     }
   ],
   studio: DEFAULT_STUDIO
@@ -57,15 +58,15 @@ const config: AppConfig = {
 
 const written = toDisk(config, sealer)
 const text = JSON.stringify(written)
-for (const secret of ['live_123_TWITCHKEY', 'TWITCH-SECRET', 'yt-key-abc', 'AIza-YOUTUBE', 'local-ingest-secret']) {
+for (const secret of ['live_123_TWITCHKEY', 'TWITCH-SECRET', 'yt-key-abc', 'AIza-YOUTUBE', 'GOCSPX-GOOGLE', 'local-ingest-secret']) {
   check(`the file never holds ${secret} in plain text`, !text.includes(secret))
 }
-check('it still holds what is not secret', text.includes('public-id') && text.includes('rtmp://live.twitch.tv/app') && text.includes('"channel":"me"'))
+check('it still holds what is not secret', text.includes('public-id') && text.includes('public.apps.googleusercontent.com') && text.includes('rtmp://live.twitch.tv/app') && text.includes('"channel":"me"'))
 check('and says its secrets are sealed', typeof written.sealed === 'string' && written.sealedFormat === 1)
 
 const read = fromDisk(JSON.parse(text), sealer)
 const back = read.config as AppConfig
-check('reading it back restores every secret', back.platforms[0].streamKey === 'live_123_TWITCHKEY' && back.platforms[0].viewers?.twitchClientSecret === 'TWITCH-SECRET' && back.platforms[1].streamKey === 'yt-key-abc' && back.platforms[1].chat.youtubeApiKey === 'AIza-YOUTUBE' && back.settings.ingestKey === 'local-ingest-secret')
+check('reading it back restores every secret', back.platforms[0].streamKey === 'live_123_TWITCHKEY' && back.platforms[0].viewers?.twitchClientSecret === 'TWITCH-SECRET' && back.platforms[1].streamKey === 'yt-key-abc' && back.platforms[1].chat.youtubeApiKey === 'AIza-YOUTUBE' && back.platforms[1].oauth?.clientSecret === 'GOCSPX-GOOGLE' && back.settings.ingestKey === 'local-ingest-secret')
 /** JSON with every object's keys in order, so two configs compare by content alone. */
 const canonical = (value: unknown): string =>
   JSON.stringify(value, (_k, v) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b))) : v))

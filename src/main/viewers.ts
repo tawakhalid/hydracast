@@ -351,19 +351,45 @@ export class ViewerCounter extends EventEmitter {
 
   private async sampleYouTube(poller: Poller): Promise<Sample> {
     const key = (poller.platform.chat.youtubeApiKey || '').trim()
-    if (!key) throw new Error('No YouTube API key set in Settings > Chat & viewers')
+    // A connected account stands in for a key: the same call, authorised by
+    // the login instead, and charged to the user's own project.
+    const account = key ? null : await this.accountTokens?.(poller.platform.id)
+    if (!key && !account) {
+      throw new Error('Connect your YouTube account, or set an API key in Settings > Chat & viewers')
+    }
 
     if (!poller.youtubeVideoId) {
-      poller.youtubeVideoId = await this.resolveYouTubeVideo(poller.platform, key)
+      poller.youtubeVideoId = account
+        ? await this.findYouTubeVideo(poller.platform)
+        : await this.resolveYouTubeVideo(poller.platform, key)
     }
-    const url =
-      `${YOUTUBE_API}/videos?part=liveStreamingDetails` +
-      `&id=${encodeURIComponent(poller.youtubeVideoId)}&key=${key}`
-    const sample = readYouTubeCount(await this.fetchJson(url))
+    const id = encodeURIComponent(poller.youtubeVideoId)
+    const sample = readYouTubeCount(
+      account
+        ? await this.fetchJson(`${YOUTUBE_API}/videos?part=liveStreamingDetails&id=${id}`, {
+            headers: { ...BROWSER_HEADERS, authorization: `Bearer ${account.token}` }
+          })
+        : await this.fetchJson(`${YOUTUBE_API}/videos?part=liveStreamingDetails&id=${id}&key=${key}`)
+    )
     // A finished broadcast means the id is spent; look it up again next time in
     // case the user started a new one mid-session.
     if (sample.count === 0) poller.youtubeVideoId = ''
     return sample
+  }
+
+  /**
+   * The live video, found from the channel's public page rather than the API's
+   * search, which costs a hundred quota units a call. The login fills in the
+   * channel id, so a connected account always has one to look up.
+   */
+  private async findYouTubeVideo(platform: Platform): Promise<string> {
+    const direct = (platform.chat.youtubeVideoId || '').trim()
+    if (direct) return extractVideoId(direct)
+    const channel = (platform.chat.youtubeChannelId || '').trim()
+    if (!channel) throw new Error('No YouTube video or channel id set')
+    const live = await liveVideoOnChannel(channel)
+    if (!live) throw new Error('No active YouTube broadcast found')
+    return live
   }
 
   private async resolveYouTubeVideo(platform: Platform, key: string): Promise<string> {

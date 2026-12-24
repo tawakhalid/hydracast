@@ -23,6 +23,7 @@ interface PlatformSecrets {
   streamKey?: string
   youtubeApiKey?: string
   twitchClientSecret?: string
+  oauthClientSecret?: string
 }
 
 interface Secrets {
@@ -34,7 +35,7 @@ interface Secrets {
 const FORMAT = 1
 
 const hasSecrets = (s: Secrets): boolean =>
-  !!s.ingestKey || Object.values(s.platforms).some((p) => !!(p.streamKey || p.youtubeApiKey || p.twitchClientSecret))
+  !!s.ingestKey || Object.values(s.platforms).some((p) => !!(p.streamKey || p.youtubeApiKey || p.twitchClientSecret || p.oauthClientSecret))
 
 /** Lifts every secret out of a config, leaving blanks behind. */
 function lift(config: AppConfig): { bare: AppConfig; secrets: Secrets } {
@@ -49,10 +50,12 @@ function lift(config: AppConfig): { bare: AppConfig; secrets: Secrets } {
     if (p.streamKey) kept.streamKey = p.streamKey
     if (p.chat?.youtubeApiKey) kept.youtubeApiKey = p.chat.youtubeApiKey
     if (p.viewers?.twitchClientSecret) kept.twitchClientSecret = p.viewers.twitchClientSecret
+    if (p.oauth?.clientSecret) kept.oauthClientSecret = p.oauth.clientSecret
     if (Object.keys(kept).length) secrets.platforms[p.id] = kept
     p.streamKey = ''
     if (p.chat) delete p.chat.youtubeApiKey
     if (p.viewers) delete p.viewers.twitchClientSecret
+    if (p.oauth) delete p.oauth.clientSecret
   }
   return { bare, secrets }
 }
@@ -67,6 +70,7 @@ function restore(config: Partial<AppConfig>, secrets: Secrets): Partial<AppConfi
     if (kept.streamKey) p.streamKey = kept.streamKey
     if (kept.youtubeApiKey) p.chat = { ...p.chat, youtubeApiKey: kept.youtubeApiKey }
     if (kept.twitchClientSecret) p.viewers = { ...(p.viewers ?? {}), twitchClientSecret: kept.twitchClientSecret }
+    if (kept.oauthClientSecret) p.oauth = { ...(p.oauth ?? {}), clientSecret: kept.oauthClientSecret }
   }
   return out
 }
