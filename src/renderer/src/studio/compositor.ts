@@ -19,6 +19,7 @@ import {
   alertTiming,
   animationFrame,
   canCrop,
+  channelsOnAir,
   containRect,
   contentRect,
   croppedRect,
@@ -426,7 +427,7 @@ export class Compositor {
     this.reconcile(config)
     this.pruneKeyers(config)
     this.readTextFiles()
-    this.syncChannels(config.audio.channels)
+    this.syncChannels(channelsOnAir(config))
     this.draw()
   }
 
@@ -2206,8 +2207,9 @@ export class Compositor {
     const target = this.gameTarget()
     if (target === this.gameAudioTarget) return
     this.gameAudioTarget = target
-    const channels = this.config?.audio.channels
-    if (channels?.some((c) => c.kind === 'game')) this.syncChannels(channels)
+    if (this.config?.audio.channels.some((c) => c.kind === 'game')) {
+      this.syncChannels(channelsOnAir(this.config))
+    }
   }
 
   /** What a channel has open; a change to it means opening the channel again. */
@@ -2253,7 +2255,7 @@ export class Compositor {
   }
 
   private channelConfig(id: string): AudioChannel | undefined {
-    return this.config?.audio.channels.find((c) => c.id === id)
+    return this.config ? channelsOnAir(this.config).find((c) => c.id === id) : undefined
   }
 
   private async openChannel(id: string, channel: Channel, config: AudioChannel): Promise<void> {

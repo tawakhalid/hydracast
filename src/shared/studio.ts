@@ -641,6 +641,18 @@ export interface Scene {
   name: string
   /** Bottom-most first, which is the order they are painted in. */
   sources: SceneSource[]
+  /**
+   * The levels this scene gives the mixer strips that follow the scene, by
+   * channel id. A following strip the scene has no level for keeps its own.
+   */
+  audio?: Record<string, SceneLevel>
+}
+
+/** A mixer strip's level in one scene. */
+export interface SceneLevel {
+  /** 0-1. */
+  volume: number
+  muted: boolean
 }
 
 export type AudioMonitor = 'off' | 'monitor' | 'both'
@@ -698,6 +710,11 @@ export interface AudioChannel extends AudioFx {
   /** dB. */
   compressorThreshold: number
   compressorRatio: number
+  /**
+   * Takes its volume and mute from the scene on air, so each scene can have
+   * its own. Its own `volume` and `muted` are what a scene not yet set uses.
+   */
+  followScene?: boolean
 }
 
 export const MAX_DELAY_MS = 2000
@@ -1092,8 +1109,20 @@ function ensureChannel(raw: Partial<AudioChannel>, index: number): AudioChannel 
     boostDb: clamp(num(raw.boostDb, 0), 0, MAX_BOOST_DB),
     gateThreshold: clamp(num(raw.gateThreshold, base.gateThreshold), -80, 0),
     compressorThreshold: clamp(num(raw.compressorThreshold, base.compressorThreshold), -60, 0),
-    compressorRatio: clamp(num(raw.compressorRatio, base.compressorRatio), 1, 20)
+    compressorRatio: clamp(num(raw.compressorRatio, base.compressorRatio), 1, 20),
+    followScene: raw.followScene === true
   }
+}
+
+/** A scene's saved levels, with anything malformed left out. */
+function ensureSceneAudio(raw: unknown): Record<string, SceneLevel> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const out: Record<string, SceneLevel> = {}
+  for (const [id, level] of Object.entries(raw as Record<string, Partial<SceneLevel>>)) {
+    if (!id || !level || typeof level !== 'object') continue
+    out[id] = { volume: clamp(num(level.volume, 1), 0, 1), muted: level.muted === true }
+  }
+  return Object.keys(out).length ? out : undefined
 }
 
 /** What the mixer held before it listed devices: two fixed channels. */
@@ -1175,7 +1204,8 @@ function ensureScenes(raw: unknown): Scene[] {
         name: s.name || `Scene ${i + 1}`,
         sources: (Array.isArray(s.sources) ? s.sources : [])
           .filter((source) => source && !isLegacyAudio(source))
-          .map(ensureSource)
+          .map(ensureSource),
+        ...(ensureSceneAudio(s.audio) ? { audio: ensureSceneAudio(s.audio) } : {})
       })
     )
 }
@@ -1657,6 +1687,78 @@ export function patchSourceEverywhere(
   }
 }
 
+/* ----------------------------------------------------- per-scene levels ---*/
+
+/** A strip's volume and mute as the scene on air has them. */
+export function channelLevel(studio: StudioConfig, channel: AudioChannel): SceneLevel {
+  const own = { volume: channel.volume, muted: channel.muted }
+  if (!channel.followScene) return own
+  const scene = studio.scenes.find((s) => s.id === studio.activeSceneId)
+  return scene?.audio?.[channel.id] ?? own
+}
+
+/** The mixer's channels with the levels of the scene on air: what is heard. */
+export function channelsOnAir(studio: StudioConfig): AudioChannel[] {
+  return studio.audio.channels.map((c) => {
+    if (!c.followScene) return c
+    const level = channelLevel(studio, c)
+    return level.volume === c.volume && level.muted === c.muted ? c : { ...c, ...level }
+  })
+}
+
+/**
+ * Changes a mixer strip. A strip that follows the scene has its volume and
+ * mute saved to the scene on air - and to that scene in the draft, so the
+ * next push does not undo a fader moved while live. Turning following on
+ * starts every scene at the level the strip had.
+ */
+export function patchChannel(
+  studio: StudioConfig,
+  channelId: string,
+  change: Partial<AudioChannel>
+): StudioConfig {
+  const channel = studio.audio.channels.find((c) => c.id === channelId)
+  if (!channel) return studio
+  const { volume, muted, ...rest } = change
+  const following = rest.followScene ?? channel.followScene
+  const level: Partial<SceneLevel> = {}
+  if (volume !== undefined) level.volume = volume
+  if (muted !== undefined) level.muted = muted
+
+  const own: Partial<AudioChannel> = following ? rest : change
+  let next: StudioConfig = {
+    ...studio,
+    audio: {
+      ...studio.audio,
+      channels: studio.audio.channels.map((c) =>
+        c.id === channelId ? { ...c, ...own, id: c.id, kind: c.kind } : c
+      )
+    }
+  }
+  if (!following || !Object.keys(level).length) return next
+
+  const current = channelLevel(studio, channel)
+  const sceneId = studio.activeSceneId
+  const inScenes = (scenes: Scene[]): Scene[] =>
+    scenes.map((scene) =>
+      scene.id === sceneId
+        ? {
+            ...scene,
+            audio: {
+              ...scene.audio,
+              [channelId]: { ...(scene.audio?.[channelId] ?? current), ...level }
+            }
+          }
+        : scene
+    )
+  next = {
+    ...next,
+    scenes: inScenes(next.scenes),
+    draft: next.draft ? { ...next.draft, scenes: inScenes(next.draft.scenes) } : null
+  }
+  return next
+}
+
 /* --------------------------------------------------------------- folders ---
  * A folder is an entry in the source list like any other, and what is in it
  * points back at it through `groupId`. The list stays one flat stack, which is
@@ -2048,7 +2150,8 @@ export function duplicateScene(
       }
       if (s.groupId && ids.has(s.groupId)) next.groupId = ids.get(s.groupId)!
       return next
-    })
+    }),
+    ...(scene.audio ? { audio: structuredClone(scene.audio) } : {})
   }
   const scenes = [...studio.scenes]
   scenes.splice(at + 1, 0, copy)

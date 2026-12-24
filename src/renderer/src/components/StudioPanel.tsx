@@ -16,6 +16,7 @@ import {
   activeScene,
   addCollection,
   addScene,
+  channelLevel,
   collectionList,
   commitEdit,
   dropSource,
@@ -34,6 +35,7 @@ import {
   moveScene,
   moveSource,
   newAudioChannel,
+  patchChannel as patchChannelIn,
   patchSource,
   patchSourceEverywhere,
   pushDraft,
@@ -275,6 +277,7 @@ function MixerStrip({
   icon,
   fx,
   flag,
+  note,
   onChange,
   onRemove,
   children
@@ -286,6 +289,8 @@ function MixerStrip({
   fx: AudioFx
   /** Why the strip is silent, when it is. */
   flag?: { text: string; detail?: string }
+  /** Something worth knowing about the strip that is not a fault. */
+  note?: { text: string; detail?: string }
   onChange: (patch: Partial<AudioFx>) => void
   onRemove?: () => void
   /** Settings beyond the ones every strip has. */
@@ -319,6 +324,11 @@ function MixerStrip({
         {flag && (
           <span className="studio-flag" title={flag.detail}>
             {flag.text}
+          </span>
+        )}
+        {note && (
+          <span className="studio-flag quiet" title={note.detail}>
+            {note.text}
           </span>
         )}
         {fx.monitor !== 'off' && (
@@ -374,11 +384,14 @@ function ChannelSettings({
   channel,
   devices,
   apps,
+  sceneName,
   onChange
 }: {
   channel: AudioChannel
   devices: AudioDevice[]
   apps: AudioApp[]
+  /** The scene on air. */
+  sceneName: string
   onChange: (patch: Partial<AudioChannel>) => void
 }) {
   const input = channel.kind === 'input'
@@ -393,6 +406,17 @@ function ChannelSettings({
           onChange={(e) => onChange({ name: e.target.value })}
         />
       </Setting>
+      <Tick
+        label="Follow scene - its own volume and mute in each scene"
+        on={!!channel.followScene}
+        onClick={() => onChange({ followScene: !channel.followScene })}
+      />
+      {channel.followScene && (
+        <div className="hint">
+          The fader and mute now set {sceneName}. Switch scene and they change to that scene's
+          level. A scene you have not set yet uses the level the strip had before.
+        </div>
+      )}
       {channel.kind === 'game' && (
         <div className="hint">
           Follows the game that Game capture shows in the scene on air, from game to game. Its
@@ -817,8 +841,11 @@ export default function StudioPanel({
   const setChannels = (next: AudioChannel[]): void =>
     onChange({ ...studio, audio: { ...studio.audio, channels: next } })
 
+  /** Volume and mute of a strip that follows the scene go to the scene on air. */
   const patchChannel = (id: string, change: Partial<AudioChannel>): void =>
-    setChannels(channels.map((c) => (c.id === id ? { ...c, ...change, id: c.id, kind: c.kind } : c)))
+    onChange(patchChannelIn(studio, id, change))
+
+  const onAirName = studio.scenes.find((s) => s.id === studio.activeSceneId)?.name ?? 'this scene'
 
   /** Whether a channel hears this device or program. There is one game channel at most. */
   const hears = (c: AudioChannel, kind: AudioChannel['kind'], id: string): boolean =>
@@ -1502,7 +1529,15 @@ export default function StudioPanel({
                   id={channel.id}
                   label={channel.name}
                   icon={channelIcon(channel.kind)}
-                  fx={channel}
+                  fx={{ ...channel, ...channelLevel(studio, channel) }}
+                  note={
+                    channel.followScene
+                      ? {
+                          text: onAirName,
+                          detail: `Follows the scene: this volume and mute are ${onAirName}'s`
+                        }
+                      : undefined
+                  }
                   flag={
                     info.status === 'error' || info.status === 'missing'
                       ? {
@@ -1523,6 +1558,7 @@ export default function StudioPanel({
                     channel={channel}
                     devices={channel.kind === 'input' ? inputs : (outputs ?? [])}
                     apps={apps ?? []}
+                    sceneName={onAirName}
                     onChange={(change) => patchChannel(channel.id, change)}
                   />
                 </MixerStrip>

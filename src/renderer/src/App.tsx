@@ -39,6 +39,7 @@ import {
   activeScene,
   addCollectionWith,
   addSource,
+  channelLevel,
   commitEdit,
   copyScenes,
   editedStudio,
@@ -46,6 +47,7 @@ import {
   hugsContent,
   hugsItsContent,
   leaveStudioMode,
+  patchChannel,
   patchSource,
   pushDraft,
   resetDraft
@@ -435,16 +437,11 @@ export default function App() {
         }
       } else if (action.startsWith('mute:')) {
         const id = action.slice(5)
-        updateStudio(
-          {
-            ...current,
-            audio: {
-              ...current.audio,
-              channels: current.audio.channels.map((c) => (c.id === id ? { ...c, muted: !c.muted } : c))
-            }
-          },
-          true
-        )
+        const channel = current.audio.channels.find((c) => c.id === id)
+        // A strip that follows the scene is muted in the scene on air.
+        if (channel) {
+          updateStudio(patchChannel(current, id, { muted: !channelLevel(current, channel).muted }), true)
+        }
       }
     })
   }, [updateStudio])

@@ -49,7 +49,7 @@ import {
   sourcesInUse
 } from '../src/shared/studio'
 import { ANIMATION_FIELDS, isSourceComplete, SOURCE_FIELDS } from '../src/shared/sources'
-import { animationFrame, COMMON_DEFAULTS, ensureTransition, formatAlert } from '../src/shared/studio'
+import { animationFrame, channelLevel, channelsOnAir, COMMON_DEFAULTS, ensureTransition, formatAlert, patchChannel } from '../src/shared/studio'
 import { buildPack, installPack, readPack, withoutData } from '../src/shared/pack'
 import type { CaptureSource, SceneSource, StudioConfig } from '../src/shared/studio'
 import {
@@ -1004,6 +1004,58 @@ check('an asset name is reduced to a file name', hostile.assets.a1.name === 'evi
   check('a new game channel is called Game audio', newAudioChannel('x', 'game', { id: '', name: '' }).name === 'Game audio')
   check('programs are matched without regard to case', sameProgram('Discord.exe', 'discord.EXE') && !sameProgram('a.exe', 'b.exe'))
   check('Game capture\'s window is named as the audio helper wants it', gameWindowId('window:132456:0') === 'window:132456' && gameWindowId('screen:0:0') === null && gameWindowId(null) === null)
+}
+
+// ---- per-scene mixer levels ------------------------------------------------
+{
+  const mic = { ...newAudioChannel('mic', 'input', { id: '', name: 'Mic' }), volume: 0.8 }
+  const music = { ...newAudioChannel('music', 'app', { id: 'Spotify.exe', name: 'Spotify' }), volume: 0.5 }
+  let s: StudioConfig = {
+    ...DEFAULT_STUDIO,
+    scenes: [
+      { id: 'game', name: 'Gameplay', sources: [] },
+      { id: 'brb', name: 'BRB', sources: [] }
+    ],
+    activeSceneId: 'game',
+    draft: null,
+    audio: { channels: [mic, music] }
+  }
+  const at = (st: StudioConfig, id: string) => channelLevel(st, st.audio.channels.find((c) => c.id === id)!)
+
+  s = patchChannel(s, 'mic', { volume: 0.3 })
+  check('a strip not following the scene keeps one level', at(s, 'mic').volume === 0.3 && !s.scenes[0].audio)
+
+  s = patchChannel(s, 'mic', { followScene: true })
+  check('turning following on keeps the level the strip had', at(s, 'mic').volume === 0.3 && !at(s, 'mic').muted)
+
+  s = patchChannel(s, 'mic', { muted: true })
+  check('muting a following strip mutes it in the scene on air only', at(s, 'mic').muted && s.scenes[0].audio?.mic?.muted === true && !s.audio.channels[0].muted)
+  check('the scene keeps the volume it had when it was first set', s.scenes[0].audio?.mic?.volume === 0.3)
+
+  s = { ...s, activeSceneId: 'brb' }
+  check('another scene not yet set has the strip\'s own level', !at(s, 'mic').muted && at(s, 'mic').volume === 0.3)
+  s = patchChannel(s, 'mic', { volume: 0.9 })
+  s = { ...s, activeSceneId: 'game' }
+  check('each scene keeps its own level', at(s, 'mic').muted && at(s, 'mic').volume === 0.3)
+  s = { ...s, activeSceneId: 'brb' }
+  check('...and the other one too', at(s, 'mic').volume === 0.9 && !at(s, 'mic').muted)
+
+  const heard = channelsOnAir(s)
+  check('what is heard has the levels of the scene on air', heard[0].volume === 0.9 && heard[1] === s.audio.channels[1])
+
+  s = patchChannel(s, 'mic', { boostDb: 6 })
+  check('settings other than volume and mute stay the strip\'s own', s.audio.channels[0].boostDb === 6 && s.scenes[1].audio?.mic?.volume === 0.9)
+
+  const drafted = patchChannel({ ...s, draft: { scenes: s.scenes, activeSceneId: 'game' } }, 'mic', { volume: 0.1 })
+  check('a level moved while live is in the draft too, so a push keeps it', drafted.draft?.scenes.find((x) => x.id === 'brb')?.audio?.mic?.volume === 0.1)
+
+  const saved = ensureStudio(JSON.parse(JSON.stringify(s)), true)
+  check('levels and following survive a save', saved.audio.channels[0].followScene === true && saved.scenes.find((x) => x.id === 'game')?.audio?.mic?.muted === true)
+  const messy = ensureStudio({ ...JSON.parse(JSON.stringify(s)), scenes: [{ id: 'x', name: 'X', sources: [], audio: { mic: { volume: 7 }, bad: null, list: [] } }] }, true)
+  check('a saved level out of range is pulled back in', messy.scenes[0].audio?.mic?.volume === 1 && messy.scenes[0].audio?.mic?.muted === false && !('bad' in (messy.scenes[0].audio ?? {})))
+
+  s = patchChannel(s, 'mic', { followScene: false })
+  check('turning following off goes back to the strip\'s own level', at(s, 'mic').volume === 0.3 && !at(s, 'mic').muted)
 }
 
 console.log(failures ? `\n${failures} FAILED` : '\nALL CHECKS PASSED')
